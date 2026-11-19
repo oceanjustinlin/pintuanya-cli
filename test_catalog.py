@@ -43,6 +43,48 @@ class CatalogTest(unittest.TestCase):
             with self.assertRaises(ValueError):pintuanya.Client('cookie=x').request('POST','/groupon/goods',body={})
 
 
+class SkuFreezeTest(unittest.TestCase):
+    def test_freeze_changes_only_one_sku_and_reconciles_without_resending(self):
+        from copy import deepcopy
+
+        before = {
+            'goods_uuid': 'item', 'category_uuid': 'new', 'title': 'Album', 'is_offline': 0,
+            'sku_list': [
+                {'sku_uuid': 'uo', 'is_freeze': 0, 'price': 14500, 'stock': 2, 'sale': 1},
+                {'sku_uuid': 'other', 'is_freeze': 0, 'price': 24000, 'stock': 0, 'sale': 0},
+                {'sku_uuid': 'frozen', 'is_freeze': 1, 'price': 29800, 'stock': 0, 'sale': 0},
+            ],
+        }
+        client = Mock()
+        client.categories.return_value = [{'category_uuid': 'new'}]
+        client.inventory.return_value = {'item': before}
+        operation, = catalog.prepare(client, 'group', [{
+            'action': 'freeze-sku', 'goods_uuid': 'item', 'sku_uuid': 'uo', 'query': 'Album',
+        }])
+        client.request.side_effect = ValueError('timeout')
+        state = {}
+        with self.assertRaisesRegex(ValueError, 'timeout'):
+            catalog.execute(client, 'group', operation, state, Mock())
+        self.assertEqual(state['status'], 'sending')
+        self.assertEqual(client.request.call_args.args, ('PUT', '/groupon/goods'))
+        body = client.request.call_args.kwargs['body']
+        self.assertEqual(body['source_category_uuid'], 'new')
+        self.assertEqual([(s['sku_uuid'], s['is_freeze']) for s in body['sku_list']],
+                         [('uo', 1), ('other', 0), ('frozen', 1)])
+        self.assertEqual(body['sku_list'][0]['stock'], 2)
+        self.assertNotIn('sale', body['sku_list'][0])
+        after = deepcopy(before)
+        after['sku_list'][0]['is_freeze'] = 1
+        after['sku_list'][1]['is_freeze'] = 1
+        client.inventory.return_value = {'item': after}
+        with self.assertRaises(ValueError):
+            catalog.execute(client, 'group', operation, state, Mock())
+        after['sku_list'][1]['is_freeze'] = 0
+        catalog.execute(client, 'group', operation, state, Mock())
+        self.assertEqual(state['status'], 'done')
+        client.request.assert_called_once()
+
+
 class UploadTest(unittest.TestCase):
     def test_deduplicated_upload_never_requests_token(self):
         import tempfile

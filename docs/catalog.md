@@ -167,3 +167,7 @@ python3 pintuanya.py --group 拼团UUID catalog-list --category 分类UUID --lim
 同名规格（忽略 Unicode、大小写、首尾和重复空格）拒绝追加；颜色或签名的语义同义仍需人工核实。执行前核对完整快照，销售状态变化也会阻止写入。PUT 前保存 sending；任何已发送但结果不确定的追加只回查，不自动重发。新增 SKU 按规格身份回查并验证新的 UUID；原 SKU 必须保持原记录。商品主图必须等于计划中的新图，相册首图及其余图片列表也必须与计划一致，否则不记为完成。排序另做计划。
 
 追加规格及旧单 SKU 转显式规格已通过 CLI 实测；具体商品、售价、库存和销售记录保存在本地忽略的 plans/ 验收记录中，不纳入公共文档。
+
+## 冻结单个 SKU
+
+以 `catalog-plan` 和 `catalog-apply` 执行 `freeze-sku`。输入数组中的操作示例为 `{"action":"freeze-sku","goods_uuid":"商品UUID","sku_uuid":"规格UUID","query":"标题关键词"}`。CLI 按标题关键词读取并核对商品 UUID，写入前核对完整快照，保存后验证目标规格已冻结及其他字段一致。发送后结果不明确时，再次应用原计划只回查。

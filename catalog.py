@@ -71,8 +71,49 @@ def matches(item, body):
                     for actual, expected in zip(item['sku_list'],body['sku_list'])))
 
 
+def freeze_sku_body(group, before, sku_uuid):
+    from append_variants import FIELDS, SKU_FIELDS
+
+    skus = before.get('sku_list') or []
+    ids = [sku.get('sku_uuid') for sku in skus]
+    if not all(ids) or len(set(ids)) != len(ids) or sku_uuid not in ids:
+        raise ValueError('商品缺少唯一有效的目标 SKU')
+    target = skus[ids.index(sku_uuid)]
+    if target.get('is_freeze') != 0:
+        raise ValueError('目标 SKU 已冻结或冻结状态异常')
+    body = {key: deepcopy(before[key]) for key in FIELDS if key in before}
+    body.update(groupon_uuid=group, source_category_uuid=before['category_uuid'])
+    if 'sku_attr_list' in before:
+        body['sku_attr_list'] = deepcopy(before['sku_attr_list'])
+    body['sku_list'] = [{key: deepcopy(sku[key]) for key in SKU_FIELDS if key in sku} for sku in skus]
+    body['sku_list'][ids.index(sku_uuid)]['is_freeze'] = 1
+    return body
+
+
+def execute_freeze_sku(client, group, op, state, save):
+    uid = op['goods_uuid']
+    before = op['before']
+    current = client.inventory(group, query=op['query']).get(uid)
+    if not state.get('status'):
+        if current != before:
+            raise ValueError('商品或销售状态与冻结计划不符，停止写入')
+        state['status'] = 'sending'
+        save()
+        client.request('PUT', '/groupon/goods', body=op['body'])
+        current = client.inventory(group, query=op['query']).get(uid)
+    expected = deepcopy(before)
+    target = next(sku for sku in expected['sku_list'] if sku['sku_uuid'] == op['sku_uuid'])
+    target['is_freeze'] = 1
+    if current != expected:
+        raise ValueError('SKU 冻结结果不符或已变化；保留状态，仅回查，不重复提交')
+    state['status'] = 'done'
+    save()
+
+
 def execute(client, group, op, state, save):
     action = op['action']
+    if action == 'freeze-sku':
+        return execute_freeze_sku(client, group, op, state, save)
     if action == 'append-variants':
         import append_variants
         return append_variants.execute(client, group, op, state, save)
@@ -176,21 +217,30 @@ def prepare(client, group, specs):
             reject_existing_work(body['title'], existing)
             operations.append({'action':action,'body':body,'identity_check':True,
                                'identity_checked_at':int(time.time())})
-        elif action in ('category','sort','append-variants'):
-            required = ('goods_uuid', 'source_category_uuid')
-            if action != 'append-variants':
-                required += ('category_uuid' if action == 'category' else 'direction',)
+        elif action in ('category','sort','append-variants','freeze-sku'):
+            if action == 'freeze-sku':
+                required = ('goods_uuid', 'sku_uuid', 'query')
+            else:
+                required = ('goods_uuid', 'source_category_uuid')
+                if action in ('category', 'sort'):
+                    required += ('category_uuid' if action == 'category' else 'direction',)
             if any(not spec.get(key) for key in required):
-                raise ValueError('分类/排序缺少必要字段')
+                raise ValueError(f'{action} 缺少必要字段')
             uid = spec['goods_uuid']
             if uid in seen_ids:
                 raise ValueError('同一计划内商品只能有一个修改动作')
             seen_ids.add(uid)
-            items = client.category_goods(group,spec['source_category_uuid'])
-            before = next((g for g in items if g['goods_uuid'] == uid),None)
+            if action == 'freeze-sku':
+                before = client.inventory(group, query=spec['query']).get(uid)
+            else:
+                items = client.category_goods(group,spec['source_category_uuid'])
+                before = next((g for g in items if g['goods_uuid'] == uid),None)
             if not before: raise ValueError('找不到商品')
             op = {'action':action,'goods_uuid':uid,'before':before}
-            if action == 'append-variants':
+            if action == 'freeze-sku':
+                op.update(sku_uuid=spec['sku_uuid'], query=spec['query'],
+                          body=freeze_sku_body(group, before, spec['sku_uuid']))
+            elif action == 'append-variants':
                 import append_variants
                 op['body'] = append_variants.build(group, before, spec)
             elif action == 'category':
