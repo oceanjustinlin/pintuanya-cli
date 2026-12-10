@@ -711,6 +711,50 @@ class CliTest(unittest.TestCase):
             self.assertEqual(SelectionClient.queries, ["测试黑胶"])
             self.assertEqual(__import__("json").loads(plan_path.read_text())["query"], "测试黑胶")
 
+    def test_category_lock_plan_selects_class_and_skips_fully_frozen_goods(self):
+        class CategoryClient(FakeClient):
+            def groups(self):
+                return [{"groupon_uuid": GROUP, "title": "黑胶"}]
+
+            def categories(self, group):
+                return [{"category_uuid": "category-1", "name": "Target"}]
+
+            def category_goods(self, group, category):
+                self_test.assertEqual((group, category), (GROUP, "category-1"))
+                return list(self.inventory(group).values())
+
+        self_test = self
+        client = CategoryClient(goods())
+        frozen = goods()
+        frozen["goods_uuid"] = "goods-2"
+        frozen["sku_list"][0]["is_freeze"] = 1
+        client.items["goods-2"] = frozen
+        with patch.object(app, "Client", return_value=client), redirect_stdout(io.StringIO()):
+            app.main(["--group", GROUP, "plan-category-lock", "TARGET", str(self.plan_path)])
+        document = json.loads(self.plan_path.read_text())
+        self.assertEqual(document["category_uuid"], "category-1")
+        self.assertEqual([(op["action"], op["goods_uuid"]) for op in document["operations"]],
+                         [("lock", "goods-1")])
+        with redirect_stdout(io.StringIO()):
+            app.apply(client, document, yes=True, plan_path=self.plan_path)
+        self.assertEqual(client.items["goods-1"]["sku_list"][0]["is_freeze"], 1)
+        self.assertEqual(client.items["goods-1"]["is_offline"], 1)
+        self.assertEqual(len(client.calls), 1)
+
+    def test_category_lock_apply_rejects_goods_moved_out_of_category(self):
+        class CategoryClient(FakeClient):
+            def category_goods(self, group, category):
+                return []
+
+        client = CategoryClient(goods())
+        document = plan(app.prepare([{"action": "lock", "goods_uuid": "goods-1"}], client.items))
+        document.pop("sha256")
+        document["category_uuid"] = "category-1"
+        document["sha256"] = app.digest(document)
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "后台状态已变化"):
+            app.apply(client, document, yes=True, plan_path=self.plan_path)
+        self.assertEqual(client.calls, [])
+
     def test_apply_uses_saved_query_for_every_inventory_read(self):
         class TargetedClient(FakeClient):
             def __init__(self, item):
@@ -795,9 +839,15 @@ class CliTest(unittest.TestCase):
 
     def test_lock_preserves_other_fields(self):
         item = goods()
+        item["category_uuid"] = "category-1"
+        item["sku_list"][0].update(stock=2, sale=1, status=3)
         payload = app.lock_payload(item, 1, GROUP)
+        self.assertEqual(payload["source_category_uuid"], "category-1")
         self.assertEqual(payload["sku_list"][0]["is_freeze"], 1)
         self.assertEqual(payload["sku_list"][0]["price"], 12000)
+        self.assertEqual(payload["sku_list"][0]["stock"], 2)
+        self.assertNotIn("sale", payload["sku_list"][0])
+        self.assertNotIn("status", payload["sku_list"][0])
         self.assertEqual(item["sku_list"][0]["is_freeze"], 0)
 
     def test_bad_price_rejected(self):

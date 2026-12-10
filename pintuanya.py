@@ -382,14 +382,47 @@ def snapshot(goods, action, sku_uuid=""):
     return True
 
 
+def category_inventory(client, group, category):
+    inventory = {}
+    for item in client.category_goods(group, category):
+        uid = item.get("goods_uuid")
+        if not uid or uid in inventory or item.get("category_uuid") != category:
+            fail("分类商品归属或 UUID 异常，停止操作")
+        inventory[uid] = item
+    return inventory
+
+
+def prepare_category_lock(client, group, selector):
+    categories = client.categories(group)
+    matches = [item for item in categories if item.get("category_uuid") == selector]
+    if not matches:
+        matches = [item for item in categories
+                   if str(item.get("name", "")).strip().casefold() == selector.casefold()]
+    if len(matches) != 1 or not matches[0].get("category_uuid"):
+        fail("找不到唯一分类，请用 categories 核对分类名或 UUID")
+    category = matches[0]["category_uuid"]
+    inventory = category_inventory(client, group, category)
+    rows = [{"action": "lock", "goods_uuid": uid} for uid, item in inventory.items()
+            if not all(value == 1 for value in snapshot(item, "lock").values())]
+    print(f"分类: {matches[0]['name']}；共 {len(inventory)} 件；待冻结 {len(rows)} 件；"
+          f"已全冻 {len(inventory) - len(rows)} 件")
+    return category, prepare(rows, inventory)
+
+
 def lock_payload(goods, freeze, group):
     """与网页 transferGoods 的字段保持一致，避免覆盖无关设置。"""
+    from append_variants import SKU_FIELDS
+
     allowed = ("goods_uuid", "category_uuid", "cover", "image_list", "title", "unit",
                "is_must_buy", "is_free_shipping", "sku_attr_list", "tiered_pricing",
                "starting_purchase", "limit_purchase")
     payload = {key: deepcopy(goods[key]) for key in allowed if key in goods}
     payload["groupon_uuid"] = group
-    skus = deepcopy(sku_items(goods))
+    payload["source_category_uuid"] = goods.get("category_uuid", "")
+    skus = [
+        {key: deepcopy(sku[key]) for key in SKU_FIELDS if key in sku}
+        for sku in sku_items(goods)
+    ]
     for sku in skus:
         sku["is_freeze"] = freeze
     payload["sku_list"] = skus
@@ -520,17 +553,24 @@ def write_operation(client, group, op, current):
 
 def execute_operations(client, plan, pending, current, handle, done):
     group, query = plan["groupon_uuid"], plan.get("query", "")
+    category = plan.get("category_uuid")
     total = len(plan["operations"])
     for index, op in pending:
         uid, action = op["goods_uuid"], op["action"]
         try:
+            if category and (uid not in current or snapshot(current[uid], action) != op["before"]):
+                fail(f"分类商品或冻结状态已变化: {uid}")
             verify_query = query or op.get("title", "")
             if action == "delete" and not query and verify_query:
                 matched = client.inventory(group, query=verify_query)
                 if uid not in matched:
                     verify_query = ""
             write_operation(client, group, op, current)
-            fresh = client.inventory(group, query=verify_query) if verify_query else client.inventory(group)
+            if category:
+                fresh = category_inventory(client, group, category)
+                current = fresh
+            else:
+                fresh = client.inventory(group, query=verify_query) if verify_query else client.inventory(group)
             item = fresh.get(uid)
             if not matches_after(item, op):
                 fail(f"写入后回查不一致: {uid}")
@@ -571,7 +611,13 @@ def apply(client, plan, yes=False, *, plan_path, resume=False):
         if input("包含永久删除。输入 DELETE 确认: ").strip() != "DELETE":
             fail("已取消删除")
     group, query = plan["groupon_uuid"], plan.get("query", "")
-    current = client.inventory(group, query=query) if query else client.inventory(group)
+    category = plan.get("category_uuid")
+    if category:
+        if query or any(op["action"] != "lock" for op in operations):
+            fail("分类冻结计划只能包含商品冻结操作")
+        current = category_inventory(client, group, category)
+    else:
+        current = client.inventory(group, query=query) if query else client.inventory(group)
     first_pending = pending[0][0] if pending else None
     reconciled = None
     for index, op in enumerate(operations, 1):
@@ -640,6 +686,9 @@ def main(argv=None):
     catalog_list.add_argument("--limit", type=int, default=10, help="完整分页核对后输出前 N 件，默认10")
     upload = commands.add_parser("upload-image", help="上传本地 PNG/JPEG/WebP 商品图片并等待审核")
     upload.add_argument("image", type=Path)
+    upload.add_argument('--fallback-image', type=Path, action='append', default=[], help='审核失败后依次尝试的已处理图片；不自动分析或修改图片')
+    image_status = commands.add_parser("image-status", help="只读回查本地图片的已有文件及审核状态，不重复上传")
+    image_status.add_argument("image", type=Path)
     catalog_plan = commands.add_parser("catalog-plan", help="从 JSON 生成创建/追加规格/分类/置顶计划")
     catalog_plan.add_argument("input", type=Path)
     catalog_plan.add_argument("output", type=Path)
@@ -660,6 +709,9 @@ def main(argv=None):
     plan.add_argument("--query", default="", help="仅查询匹配标题的商品，适合少量操作")
     plan.add_argument("input", type=Path)
     plan.add_argument("output", type=Path)
+    category_lock = commands.add_parser("plan-category-lock", help="生成指定分类全部商品的冻结计划")
+    category_lock.add_argument("category", help="分类名或 UUID")
+    category_lock.add_argument("output", type=Path)
     run = commands.add_parser("apply", help="执行已保存计划")
     run.add_argument("plan", type=Path)
     run.add_argument("--yes", action="store_true", help="跳过普通确认；删除仍需二次输入")
@@ -694,7 +746,7 @@ def main(argv=None):
         import auth
         auth.run_command(args, config, Client)
         return
-    if args.command in ("list", "get", "export", "plan", "categories", "catalog-plan", "catalog-list",
+    if args.command in ("list", "get", "export", "plan", "plan-category-lock", "categories", "catalog-plan", "catalog-list",
                         "orders", "orders-export", "order-plan") and not args.group:
         fail("请先用 groups 查看并选择拼团；通过 --group 传入 UUID 或完整名称")
     if args.command in ("catalog-list", "orders") and getattr(args, "limit", 1) <= 0:
@@ -723,7 +775,10 @@ def main(argv=None):
         order_ops.apply(client, document, args.plan, yes=args.yes, resume=args.resume)
     elif args.command == "upload-image":
         import catalog
-        print(catalog.upload_image(client, args.image))
+        print(catalog.upload_images(client, [args.image] + args.fallback_image))
+    elif args.command == "image-status":
+        import catalog
+        print(json.dumps(catalog.image_status(client, args.image), ensure_ascii=False, indent=2))
     elif args.command in ("categories", "catalog-plan", "catalog-apply", "catalog-list"):
         import catalog
         if args.command == "catalog-apply":
@@ -772,16 +827,26 @@ def main(argv=None):
                 write_csv(items, sys.stdout)
             else:
                 show_table(items)
-    elif args.command == "plan":
+    elif args.command in ("plan", "plan-category-lock"):
         group = resolve_group(client, args.group)
-        inventory = client.inventory(group, query=args.query) if args.query else client.inventory(group)
-        operations = prepare(read_rows(args.input), inventory)
         document = {"version": 1, "groupon_uuid": group,
-                    "created_at": datetime.now(timezone.utc).isoformat(), "operations": operations}
-        if args.query:
-            document["query"] = args.query
+                    "created_at": datetime.now(timezone.utc).isoformat()}
+        if args.command == "plan-category-lock":
+            category, operations = prepare_category_lock(client, group, args.category.strip())
+            if not operations:
+                print("没有待冻结商品，未生成计划")
+                return
+            document["category_uuid"] = category
+        else:
+            inventory = client.inventory(group, query=args.query) if args.query else client.inventory(group)
+            operations = prepare(read_rows(args.input), inventory)
+            if args.query:
+                document["query"] = args.query
+        document["operations"] = operations
         document["sha256"] = digest(document)
-        args.output.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        mode = "x" if args.command == "plan-category-lock" else "w"
+        with args.output.open(mode, encoding="utf-8") as handle:
+            handle.write(json.dumps(document, ensure_ascii=False, indent=2) + "\n")
         show(operations)
         print(f"计划已保存: {args.output}")
     else:

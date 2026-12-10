@@ -114,6 +114,9 @@ def execute(client, group, op, state, save):
     action = op['action']
     if action == 'freeze-sku':
         return execute_freeze_sku(client, group, op, state, save)
+    if action == 'images':
+        import goods_images
+        return goods_images.execute(client, group, op, state, save)
     if action == 'append-variants':
         import append_variants
         return append_variants.execute(client, group, op, state, save)
@@ -217,7 +220,7 @@ def prepare(client, group, specs):
             reject_existing_work(body['title'], existing)
             operations.append({'action':action,'body':body,'identity_check':True,
                                'identity_checked_at':int(time.time())})
-        elif action in ('category','sort','append-variants','freeze-sku'):
+        elif action in ('category','sort','append-variants','images','freeze-sku'):
             if action == 'freeze-sku':
                 required = ('goods_uuid', 'sku_uuid', 'query')
             else:
@@ -240,6 +243,9 @@ def prepare(client, group, specs):
             if action == 'freeze-sku':
                 op.update(sku_uuid=spec['sku_uuid'], query=spec['query'],
                           body=freeze_sku_body(group, before, spec['sku_uuid']))
+            elif action == 'images':
+                import goods_images
+                op['body'] = goods_images.build(group, before, spec)
             elif action == 'append-variants':
                 import append_variants
                 op['body'] = append_variants.build(group, before, spec)
@@ -278,13 +284,50 @@ def run(client, document, path, yes=False):
         print(json.dumps({'index':index,**item},ensure_ascii=False))
 
 
-def upload_image(client, path):
-    """Use the same MD5/token/audit flow as the web client (Qiniu region z0)."""
-    import hashlib
+class ImageRejected(ValueError):
+    """A definite rejection that allows trying a different prepared image."""
+
+
+class ImageAuditFailed(ImageRejected):
+    """A terminal audit rejection, distinct from network errors and pending tasks."""
+    def __init__(self, result):
+        self.status = result['status']
+        self.reason = result['reason']
+        self.digest = result['digest']
+        super().__init__(f"图片审核任务失败（status={self.status}）：{self.reason}；digest={self.digest}；{result['next_step']}；可用 image-status 回查")
+
+
+def upload_images(client, paths, max_attempts=3):
+    """Try prepared repairs only after rejection; never retry uncertain writes."""
+    import sys
     import time
-    import uuid
-    import urllib.request
-    import os
+    if type(max_attempts) is not int or not 1 <= max_attempts <= 3:
+        raise ValueError('图片最多尝试 1 至 3 次')
+    candidates, seen = [], set()
+    for path in paths:
+        _, _, md5 = image_file(path)
+        if md5 not in seen:
+            candidates.append(path)
+            seen.add(md5)
+        if len(candidates) == max_attempts:
+            break
+    if not candidates:
+        raise ValueError('至少需要一张图片')
+    for index, path in enumerate(candidates):
+        try:
+            return upload_image(client, path)
+        except ImageRejected as error:
+            print(f'图片尝试 {index + 1}/{len(candidates)} 未通过：{error}', file=sys.stderr)
+            if index + 1 == len(candidates):
+                print('图片循环已停止；没有更多候选或已达到次数上限，未使用失败图片。', file=sys.stderr)
+                raise
+            print('5 秒后上传下一张已处理图片并重新审核。', file=sys.stderr)
+            time.sleep(5)
+
+
+def image_file(path):
+    """Validate the local file and identify the exact bytes used by audit."""
+    import hashlib
     path = Path(path)
     if path.stat().st_size > 20 * 1024 * 1024:
         raise ValueError('图片超过 20 MB')
@@ -296,7 +339,54 @@ def upload_image(client, path):
                   'webp': data.startswith(b'RIFF') and data[8:12] == b'WEBP'}
     if not signatures.get(suffix):
         raise ValueError('仅支持内容与扩展名一致的 PNG/JPEG/WebP')
-    md5 = hashlib.md5(data).hexdigest()
+    return data, suffix, hashlib.md5(data).hexdigest()
+
+
+def upload_reason(value, secrets=()):
+    """Expose only a bounded, credential-redacted server error field."""
+    import re
+    from pintuanya import safe_error
+    if not isinstance(value, str) or not value.strip():
+        return '服务端未提供具体原因'
+    for secret in secrets:
+        if secret:
+            value = value.replace(secret, '[已隐藏]')
+    value = safe_error(value)
+    value = re.sub(r'(?i)\b(token|cookie|authorization|code|state)\s*[:=]\s*[^\s,;]+',
+                   r'\1=[已隐藏]', value)
+    return ' '.join(value.split())[:300]
+
+
+def audit_result(client, md5, secrets=()):
+    data = client.request('GET', '/file/audit/status', params={'digest': md5}).get('data')
+    data = data if isinstance(data, dict) else {}
+    status = data.get('status')
+    return {'digest': md5, 'stage': 'audit', 'status': status,
+            'usable': status == 2,
+            'reason': upload_reason(data.get('error_message'), secrets) if status != 2 else '',
+            'next_step': ('审核任务失败；不能据此判定是内容违规或限流；核实具体原因后再处理'
+                          if status == 3 else
+                          '审核通过' if status == 2 else
+                          '只回查 image-status，不要重新上传或使用未通过审核的图片')}
+
+
+def image_status(client, path):
+    """Read-only recovery: no token request or storage upload."""
+    _, _, md5 = image_file(path)
+    existing = client.request('GET', '/file', params={'dir': 'groupon-goods', 'digest': md5}).get('data') or {}
+    if existing.get('url'):
+        return {'digest': md5, 'stage': 'existing_file', 'status': 2,
+                'usable': True, 'url': existing['url'], 'reason': ''}
+    return audit_result(client, md5)
+
+
+def upload_image(client, path):
+    """Use the same MD5/token/audit flow as the web client (Qiniu region z0)."""
+    import time
+    import uuid
+    import urllib.request
+    import os
+    data, suffix, md5 = image_file(path)
     existing = client.request('GET','/file',params={'dir':'groupon-goods','digest':md5}).get('data') or {}
     if existing.get('url'):
         return existing['url']
@@ -322,14 +412,20 @@ def upload_image(client, path):
         with opener(request,timeout=60) as response:
             result = json.load(response)
     except (OSError,ValueError):
-        raise ValueError('图片上传失败；未输出上传凭据，请先回查再重试') from None
+        raise ValueError(f'图片存储上传结果不确定；digest={md5}；先用 image-status 回查，不要重新上传；详细响应已隐藏') from None
+    if isinstance(result, dict) and (result.get('error') or result.get('success') is False
+            or str(result.get('code')) not in ('None', '0', '200')):
+        reason = upload_reason(result.get('error') or result.get('error_message')
+                               or result.get('message') or result.get('msg'), (token['token'],))
+        error_class = ImageRejected if any(word in reason for word in ('不符合规范', '审核失败', '审核不通过', '违规')) else ValueError
+        raise error_class(f'图片存储/回调失败：{reason}；digest={md5}；先用 image-status 回查；未进入审核轮询')
     if isinstance(result, dict) and result.get('key', key) != key:
         raise ValueError('上传返回的文件标识不一致')
     for _ in range(10):
-        status = client.request('GET','/file/audit/status',params={'digest':md5}).get('data') or {}
-        if status.get('status') == 2:
+        status = audit_result(client, md5, (token['token'],))
+        if status['usable']:
             return 'https://img.pintuanya.com/' + key
-        if status.get('status') == 3:
-            raise ValueError('图片审核未通过')
+        if status['status'] == 3:
+            raise ImageAuditFailed(status)
         time.sleep(1)
-    raise ValueError('图片审核尚未完成；请稍后回查，勿直接使用')
+    raise ValueError(f'图片审核尚未完成；digest={md5}；用 image-status 回查，不要重新上传或使用未通过审核的图片')

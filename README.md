@@ -138,6 +138,15 @@ python3 pintuanya.py apply plan.json
 
 针对少量商品，可以在生成计划时加上 `--query '商品标题'`。程序仍按 UUID 匹配，并把查询词保存在计划中。
 
+按分类批量冻结时，直接用分类名或 UUID 生成计划，无需准备 CSV。
+
+```bash
+python3 pintuanya.py --group '拼团UUID' plan-category-lock 'Target' plans/target-lock.json
+python3 pintuanya.py apply plans/target-lock.json
+```
+
+计划包含该分类下仍有未冻结规格的商品，覆盖上架和下架商品。CLI 逐件冻结全部规格，执行前检查分类归属和冻结状态，写入后在原分类回查。分类为空或全部规格已冻结时，命令只报告结果。
+
 计划包含拼团 UUID、变更前后状态和 SHA-256 校验。执行时使用计划内的拼团；也可再传 `--group` 做一致性检查。执行前会统一核对当前状态与 `before`，每项写入后检查 `after`，发现不一致就停止。
 
 执行时输入 `APPLY 数量` 确认。计划包含删除时还要输入 `DELETE`；`--yes` 只跳过普通确认。删除可能影响未付款订单中的商品，请在执行前确认对应商品和订单影响，并先用少量商品验证操作。
