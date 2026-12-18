@@ -110,10 +110,56 @@ def execute_freeze_sku(client, group, op, state, save):
     save()
 
 
+def stock_sku_body(group, before, sku_uuid, target_stock):
+    from append_variants import FIELDS, SKU_FIELDS
+
+    if type(target_stock) is not int or not 0 <= target_stock <= 100000:
+        raise ValueError('stock 必须为 0 至 100000 的整数；0 表示不限')
+    skus = before.get('sku_list') or []
+    ids = [sku.get('sku_uuid') for sku in skus]
+    if not all(ids) or len(set(ids)) != len(ids) or sku_uuid not in ids:
+        raise ValueError('商品缺少唯一有效的目标 SKU')
+    target = skus[ids.index(sku_uuid)]
+    current_stock = target.get('stock')
+    if type(current_stock) is not int or current_stock < 0:
+        raise ValueError('目标 SKU 当前库存字段异常')
+    if current_stock == target_stock:
+        raise ValueError('目标 SKU 库存没有变化')
+    body = {key: deepcopy(before[key]) for key in FIELDS if key in before}
+    body.update(groupon_uuid=group, source_category_uuid=before['category_uuid'])
+    if 'sku_attr_list' in before:
+        body['sku_attr_list'] = deepcopy(before['sku_attr_list'])
+    body['sku_list'] = [{key: deepcopy(sku[key]) for key in SKU_FIELDS if key in sku} for sku in skus]
+    body['sku_list'][ids.index(sku_uuid)]['stock'] = target_stock
+    return body
+
+
+def execute_stock_sku(client, group, op, state, save):
+    uid = op['goods_uuid']
+    before = op['before']
+    current = client.inventory(group, query=op['query']).get(uid)
+    if not state.get('status'):
+        if current != before:
+            raise ValueError('商品或销售状态与库存计划不符，停止写入')
+        state['status'] = 'sending'
+        save()
+        client.request('PUT', '/groupon/goods', body=op['body'])
+        current = client.inventory(group, query=op['query']).get(uid)
+    expected = deepcopy(before)
+    target = next(sku for sku in expected['sku_list'] if sku['sku_uuid'] == op['sku_uuid'])
+    target['stock'] = op['stock']
+    if current != expected:
+        raise ValueError('SKU 库存更新结果不符或已变化；保留状态，仅回查，不重复提交')
+    state['status'] = 'done'
+    save()
+
+
 def execute(client, group, op, state, save):
     action = op['action']
     if action == 'freeze-sku':
         return execute_freeze_sku(client, group, op, state, save)
+    if action == 'stock':
+        return execute_stock_sku(client, group, op, state, save)
     if action == 'images':
         import goods_images
         return goods_images.execute(client, group, op, state, save)
@@ -220,8 +266,8 @@ def prepare(client, group, specs):
             reject_existing_work(body['title'], existing)
             operations.append({'action':action,'body':body,'identity_check':True,
                                'identity_checked_at':int(time.time())})
-        elif action in ('category','sort','append-variants','images','freeze-sku'):
-            if action == 'freeze-sku':
+        elif action in ('category','sort','append-variants','images','freeze-sku','stock'):
+            if action in ('freeze-sku', 'stock'):
                 required = ('goods_uuid', 'sku_uuid', 'query')
             else:
                 required = ('goods_uuid', 'source_category_uuid')
@@ -233,7 +279,7 @@ def prepare(client, group, specs):
             if uid in seen_ids:
                 raise ValueError('同一计划内商品只能有一个修改动作')
             seen_ids.add(uid)
-            if action == 'freeze-sku':
+            if action in ('freeze-sku', 'stock'):
                 before = client.inventory(group, query=spec['query']).get(uid)
             else:
                 items = client.category_goods(group,spec['source_category_uuid'])
@@ -243,6 +289,22 @@ def prepare(client, group, specs):
             if action == 'freeze-sku':
                 op.update(sku_uuid=spec['sku_uuid'], query=spec['query'],
                           body=freeze_sku_body(group, before, spec['sku_uuid']))
+            elif action == 'stock':
+                has_stock, has_delta = 'stock' in spec, 'delta' in spec
+                if has_stock == has_delta:
+                    raise ValueError('stock 操作必须且只能指定 stock 或 delta 之一')
+                if has_delta:
+                    delta = spec['delta']
+                    if type(delta) is not int or delta == 0:
+                        raise ValueError('delta 必须为非零整数')
+                    sku = next((s for s in (before.get('sku_list') or []) if s.get('sku_uuid') == spec['sku_uuid']), None)
+                    if not sku or type(sku.get('stock')) is not int:
+                        raise ValueError('商品缺少唯一有效的目标 SKU')
+                    target_stock = sku['stock'] + delta
+                else:
+                    target_stock = spec['stock']
+                op.update(sku_uuid=spec['sku_uuid'], query=spec['query'], stock=target_stock,
+                          body=stock_sku_body(group, before, spec['sku_uuid'], target_stock))
             elif action == 'images':
                 import goods_images
                 op['body'] = goods_images.build(group, before, spec)

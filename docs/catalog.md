@@ -194,3 +194,7 @@ python3 pintuanya.py --group 拼团UUID catalog-list --category 分类UUID --lim
 ## 冻结单个 SKU
 
 以 `catalog-plan` 和 `catalog-apply` 执行 `freeze-sku`。输入数组中的操作示例为 `{"action":"freeze-sku","goods_uuid":"商品UUID","sku_uuid":"规格UUID","query":"标题关键词"}`。CLI 按标题关键词读取并核对商品 UUID，写入前核对完整快照，保存后验证目标规格已冻结及其他字段一致。发送后结果不明确时，再次应用原计划只回查。
+
+## 修改单个 SKU 库存
+
+以 `catalog-plan` 和 `catalog-apply` 执行 `stock`，二选一提供目标整数 `stock`（0 表示不限）或相对增量 `delta`（计划阶段即解析为目标库存整数，保证续跑幂等）。示例：`{"action":"stock","goods_uuid":"商品UUID","sku_uuid":"规格UUID","query":"标题关键词","delta":1}`。写入前核对完整商品快照，保存后回查目标规格库存已更新且其余字段一致；发送后结果不明确时只回查、不重复提交。

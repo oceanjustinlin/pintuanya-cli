@@ -181,3 +181,85 @@ class VariantTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             catalog.create_body('g',{'title':'a','category_uuid':'new','images':['https://example.com/a.png'],
              'variants':[{'name':'red','price':'315'},{'name':'red','price':'315'}]})
+
+
+class StockSkuTest(unittest.TestCase):
+    def sample_goods(self, stock=1):
+        return {
+            'groupon_uuid': 'g',
+            'goods_uuid': 'goods-1',
+            'category_uuid': 'cat-new',
+            'cover': 'https://img.example.com/a.jpg',
+            'image_list': ['https://img.example.com/a.jpg'],
+            'title': 'Artist - Album',
+            'unit': '张',
+            'is_freeze': 0,
+            'is_offline': 0,
+            'is_must_buy': 0,
+            'is_free_shipping': 0,
+            'limit_purchase': 0,
+            'starting_purchase': 0,
+            'sku_attr_list': [{'attr_name': '默认规格', 'attr_value_list': ['Limited', 'Standard']}],
+            'sku_list': [
+                {'sku_uuid': 'sku-1', 'cover': 'https://img.example.com/a.jpg', 'price': 38500,
+                 'cost_price': 0, 'stock': stock, 'sku_number': '', 'is_freeze': 0, 'sale': 1, 'status': 3,
+                 'sku_info_list': [{'name': '默认规格', 'value': 'Limited'}]},
+                {'sku_uuid': 'sku-2', 'cover': 'https://img.example.com/b.jpg', 'price': 28500,
+                 'cost_price': 0, 'stock': 0, 'sku_number': '', 'is_freeze': 0, 'sale': 0, 'status': 3,
+                 'sku_info_list': [{'name': '默认规格', 'value': 'Standard'}]},
+            ],
+        }
+
+    def test_stock_delta_plan_apply_and_recovery_without_double_put(self):
+        before = self.sample_goods(stock=1)
+        after = self.sample_goods(stock=2)
+        client = Mock()
+        client.categories.return_value = [{'category_uuid': 'cat-new'}]
+        client.inventory.return_value = {'goods-1': before}
+
+        ops = catalog.prepare(client, 'g', [
+            {'action': 'stock', 'goods_uuid': 'goods-1', 'sku_uuid': 'sku-1', 'query': 'Album', 'delta': 1}
+        ])
+        self.assertEqual(ops[0]['stock'], 2)
+        self.assertEqual([s['stock'] for s in ops[0]['body']['sku_list']], [2, 0])
+
+        # 写入前若快照已变化，拒绝写入
+        drifted = self.sample_goods(stock=1)
+        drifted['sku_list'][0]['sale'] = 2
+        client.inventory.return_value = {'goods-1': drifted}
+        state = {}
+        with self.assertRaisesRegex(ValueError, '不符'):
+            catalog.execute(client, 'g', ops[0], state, lambda: None)
+        client.request.assert_not_called()
+
+        # 正常写入 + 回查通过
+        client.inventory.side_effect = [{'goods-1': before}, {'goods-1': after}]
+        saved = []
+        catalog.execute(client, 'g', ops[0], state, lambda: saved.append(state.get('status')))
+        client.request.assert_called_once_with('PUT', '/groupon/goods', body=ops[0]['body'])
+        self.assertEqual(saved, ['sending', 'done'])
+
+        # 模拟中断后处于 sending 状态：仅回查，不重复 PUT
+        client.reset_mock()
+        client.inventory.side_effect = [{'goods-1': after}]
+        sending_state = {'status': 'sending'}
+        catalog.execute(client, 'g', ops[0], sending_state, lambda: None)
+        client.request.assert_not_called()
+        self.assertEqual(sending_state['status'], 'done')
+
+    def test_stock_validation_rejects_invalid_or_noop(self):
+        before = self.sample_goods(stock=1)
+        client = Mock()
+        client.categories.return_value = [{'category_uuid': 'cat-new'}]
+        client.inventory.return_value = {'goods-1': before}
+
+        for bad_spec in (
+            {'action': 'stock', 'goods_uuid': 'goods-1', 'sku_uuid': 'sku-1', 'query': 'Album'},
+            {'action': 'stock', 'goods_uuid': 'goods-1', 'sku_uuid': 'sku-1', 'query': 'Album', 'stock': 2, 'delta': 1},
+            {'action': 'stock', 'goods_uuid': 'goods-1', 'sku_uuid': 'sku-1', 'query': 'Album', 'stock': 1},
+            {'action': 'stock', 'goods_uuid': 'goods-1', 'sku_uuid': 'sku-1', 'query': 'Album', 'delta': -2},
+            {'action': 'stock', 'goods_uuid': 'goods-1', 'sku_uuid': 'sku-1', 'query': 'Album', 'delta': 0},
+        ):
+            with self.assertRaises(ValueError, msg=bad_spec):
+                catalog.prepare(client, 'g', [bad_spec])
+
