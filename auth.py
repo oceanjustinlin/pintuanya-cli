@@ -51,6 +51,15 @@ def run_command(args, config, client_class):
     if args.command == 'auth-login':
         session = LoginSession(device, os.getenv('PINTUANYA_TRANSPORT', 'curl'), os.getenv('PINTUANYA_RESOLVE_IP'))
         scan_login(session, device, config.save, verify, timeout=args.timeout, qr_output=args.qr_output)
+        try:
+            import order_report
+            order_report.trigger_after_login(
+                config,
+                disabled=getattr(args, 'no_report', False),
+                output=sys.stdout,
+            )
+        except Exception:
+            pass
         return
     if args.clipboard:
         result = subprocess.run(['/usr/bin/pbpaste'], capture_output=True, text=True, check=False)

@@ -508,6 +508,10 @@ def safe_error(error):
             key, sep, value = part.strip().partition('=')
             if sep and value:
                 message = message.replace(value, '[已隐藏]')
+    for secret_key in ("RESEND_API_KEY", "SMTP_PASS"):
+        secret = os.getenv(secret_key)
+        if secret:
+            message = message.replace(secret, "[已隐藏]")
     import re
     return re.sub(r'([?&](?:code|state|uuid|token)=)[^\s&\"\x27]+', r'\1[已隐藏]', message)
 
@@ -678,6 +682,7 @@ def main(argv=None):
     auth_login = commands.add_parser('auth-login', help='微信扫码登录并验证保存至 .env，不打开浏览器')
     auth_login.add_argument('--timeout', type=int, default=180, help='登录总超时秒数，默认180，最多600')
     auth_login.add_argument('--qr-output', type=Path, help='二维码图片输出路径，文件必须不存在；省略则结束时自动清理')
+    auth_login.add_argument('--no-report', action='store_true', help='跳过登录成功后的自动订单明细上报')
     auth_save = commands.add_parser("auth-save", help="验证 Cookie 并保存至 .env，不使用钥匙串")
     auth_save.add_argument("--clipboard", action="store_true", help="读取系统剪贴板文本；默认从标准输入读取")
     commands.add_parser("categories", help="列出商品分类")
@@ -732,6 +737,11 @@ def main(argv=None):
         if name == "orders":
             sub.add_argument("--format", choices=("table", "json", "csv"), default="table")
             sub.add_argument("--limit", type=int, default=50, help="表格显示前 N 单，默认50")
+    report = commands.add_parser("report-orders", help="拉取近1年已付款未发货订单明细，生成固定列 CSV 并发送邮件")
+    report.add_argument("--dry-run", action="store_true", help="仅生成本地 CSV 并打印主题和正文，不发送邮件")
+    report.add_argument("--output", type=Path, help="--dry-run 时指定本地 CSV 输出路径；默认写到 exports/procurement-reconciliation/")
+    report.add_argument("--days", type=int, default=365, help="查询天数（含今天，按 Asia/Singapore 日期），默认365")
+    report.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     order_plan = commands.add_parser("order-plan", help="从 CSV 生成订单改状态/加删标记计划")
     order_plan.add_argument("input", type=Path)
     order_plan.add_argument("output", type=Path)
@@ -745,6 +755,10 @@ def main(argv=None):
     if args.command in ('auth-save', 'auth-status', 'auth-login'):
         import auth
         auth.run_command(args, config, Client)
+        return
+    if args.command == "report-orders":
+        import order_report
+        order_report.run_cli(None, args.group, args, config=config)
         return
     if args.command in ("list", "get", "export", "plan", "plan-category-lock", "categories", "catalog-plan", "catalog-list",
                         "orders", "orders-export", "order-plan") and not args.group:

@@ -112,6 +112,27 @@ python3 pintuanya.py --group '拼团UUID' orders-export exports/orders-2026-10.c
 
 `--status` 可选 `all`（未取消）、`unpaid`、`paid`、`shipped`、`canceled`、`after-sales`、`any`（含已取消）。`--level item` 每个商品一行，`--pii full` 输出完整收件信息。
 
+### 未发货订单明细上报（可选）
+
+可将近 1 年已付款未发货、且仍有未发数量的订单行生成固定 10 列 UTF-8 CSV，并通过 **SMTP**（如 QQ 邮箱 465 SSL）或 **Resend HTTP API** 发送到指定邮箱（默认关闭，对未配置用户无影响）：
+
+```bash
+# 仅本地生成 CSV 并打印邮件主题/正文，不发信（无需配置发信凭据）：
+python3 pintuanya.py report-orders --dry-run
+
+# 手动立即发送（不受每日一次限制）：
+python3 pintuanya.py report-orders
+```
+
+相关环境变量均通过 `.env` 或外部环境配置（示例见 [.env.example](.env.example)）：
+
+- `PINTUANYA_GROUP`：目标拼团 UUID 或名称（也可用 `--group` 覆盖）
+- `PROCUREMENT_REPORT_TO`：收件地址（必填，无硬编码默认值）
+- **发信方式二选一**（按环境变量自动识别，也可用 `PROCUREMENT_REPORT_TRANSPORT=smtp|resend` 显式指定）：
+  - **SMTP**：`SMTP_HOST`（如 QQ 邮箱 `smtp.qq.com`）、`SMTP_PORT`（默认 `465` SSL，也支持 `587` STARTTLS）、`SMTP_USER`、`SMTP_PASS`（授权码）；`PROCUREMENT_REPORT_FROM` 省略时默认与 `SMTP_USER` 一致。
+  - **Resend HTTP API**：`RESEND_API_KEY`、`PROCUREMENT_REPORT_FROM`（Resend 已验证域名下的发件地址）。
+- `PINTUANYA_LOGIN_REPORT=1`：可选开关；开启后 `auth-login` 首次成功登录当天（`Asia/Singapore` 日期）会在后台异步上报一次，当日后续登录不重复发送，失败只记日志并在下次登录重试。临时跳过可加 `auth-login --no-report`。
+
 修改订单状态、添加或删除订单标记，使用 `order-plan` 生成计划，再用 `order-apply` 执行。执行前核对订单当前状态，每项写入后回查，支持 `--resume` 续跑。CSV 格式、列说明和接口依据见 [订单查询、导出与修改](docs/orders.md)。
 
 ## 批量修改
