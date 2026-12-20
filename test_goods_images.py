@@ -1,6 +1,6 @@
 from copy import deepcopy
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import catalog
 import goods_images
 from test_append_variants import existing
@@ -69,10 +69,12 @@ class GoodsImagesTest(unittest.TestCase):
         after['sku_list'][0]['cover'] = new_url + '?token=readback'
         client = Mock()
         client.category_goods.side_effect = [[original], [after], [after]]
-        client.request.return_value = {'data': {'url': new_url + '?token=file'}}
+        client.request.return_value = {'data': {'url': new_url + '?token=file', 'digest': digest}}
         op = {'before': before, 'body': body}
         state = {}
-        goods_images.execute(client, 'group', op, state, Mock())
+        with patch('image_delivery.verify_download') as download:
+            goods_images.execute(client, 'group', op, state, Mock())
+        download.assert_called_once_with(new_url + '?token=file')
         sent = client.request.call_args.kwargs['body']
         self.assertEqual(sent['cover'], new_url + '?token=file')
         self.assertEqual(sent['sku_list'][0]['stock'], 2)

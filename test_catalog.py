@@ -89,10 +89,15 @@ class UploadTest(unittest.TestCase):
     def test_deduplicated_upload_never_requests_token(self):
         import tempfile
         from pathlib import Path
+        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'a.png';p.write_bytes(b'\x89PNG\r\n\x1a\nabc')
-            client=Mock();client.request.return_value={'data':{'url':'https://img.pintuanya.com/a.png'}}
-            self.assertEqual(catalog.upload_image(client,p),'https://img.pintuanya.com/a.png')
+            url = 'https://assets.pintuanya.com/groupon-goods/a.png'
+            digest = catalog.image_file(p)[2]
+            client=Mock();client.request.return_value={'data':{'url':url+'?token=example','digest':digest}}
+            with patch('catalog.verify_download') as download:
+                self.assertEqual(catalog.upload_image(client,p)['url'],url)
+            download.assert_called_once_with(url+'?token=example')
             self.assertEqual(client.request.call_count,1)
 
     def test_upload_does_not_send_session_cookie_to_storage(self):
@@ -101,12 +106,15 @@ class UploadTest(unittest.TestCase):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'a.png';p.write_bytes(b'\x89PNG\r\n\x1a\nabc')
-            client=Mock();client.request.side_effect=[{'data':{}},{'data':{'token':'scoped-token','key':'groupon-goods/a.png'}},{'data':{'status':2}}]
-            with patch('pintuanya.urllib.request.urlopen',return_value=io.BytesIO(json.dumps({'key':'groupon-goods/a.png'}).encode())) as send:
-                self.assertEqual(catalog.upload_image(client,p),'https://img.pintuanya.com/groupon-goods/a.png')
+            url = 'https://assets.pintuanya.com/groupon-goods/a.png'
+            client=Mock();client.request.side_effect=[{'data':{}},{'data':{'token':'scoped-token','key':'groupon-goods/a.png'}},{'data':{'status':2}},
+                {'data':{'digest':catalog.image_file(p)[2],'url':url+'?token=example'}}]
+            with patch('pintuanya.urllib.request.urlopen',return_value=io.BytesIO(json.dumps({'key':'groupon-goods/a.png'}).encode())) as send, patch('catalog.verify_download') as download:
+                self.assertEqual(catalog.upload_image(client,p)['url'],url)
             request=send.call_args.args[0]
             self.assertFalse(request.has_header('Cookie'))
             self.assertIn(b'scoped-token',request.data)
+            download.assert_called_once_with(url+'?token=example')
 
 class SortingTest(unittest.TestCase):
     def test_absolute_sort_accepts_only_order_change_from_previous_move(self):
@@ -139,9 +147,11 @@ class UploadCallbackTest(unittest.TestCase):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'a.png';p.write_bytes(b'\x89PNG\r\n\x1a\nabc')
-            c=Mock();c.request.side_effect=[{'data':{}},{'data':{'token':'scoped-token','key':'groupon-goods/a.png'}},{'data':{'status':2}}]
-            with patch('pintuanya.urllib.request.urlopen',return_value=io.BytesIO(b'null')):
-                self.assertEqual(catalog.upload_image(c,p),'https://img.pintuanya.com/groupon-goods/a.png')
+            url = 'https://assets.pintuanya.com/groupon-goods/a.png'
+            c=Mock();c.request.side_effect=[{'data':{}},{'data':{'token':'scoped-token','key':'groupon-goods/a.png'}},{'data':{'status':2}},
+                {'data':{'digest':catalog.image_file(p)[2],'url':url}}]
+            with patch('pintuanya.urllib.request.urlopen',return_value=io.BytesIO(b'null')), patch('catalog.verify_download'):
+                self.assertTrue(catalog.upload_image(c,p)['usable'])
 
 class CategoryPaginationTest(unittest.TestCase):
     def test_category_scan_handles_server_page_cap(self):

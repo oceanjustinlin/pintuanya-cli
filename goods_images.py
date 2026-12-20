@@ -1,17 +1,8 @@
 """Change goods cover/gallery through the existing full goods update protocol."""
 from copy import deepcopy
 import re
-from urllib.parse import urlsplit, urlunsplit
 from append_variants import FIELDS, SKU_FIELDS
-
-
-def image_identity(url):
-    if isinstance(url, str):
-        parts = urlsplit(url)
-        if (parts.scheme == 'https' and parts.netloc in ('assets.pintuanya.com', 'img.pintuanya.com')
-                and parts.path.startswith('/groupon-goods/')):
-            return urlunsplit(parts._replace(query='', fragment=''))
-    return url
+from image_delivery import image_identity, resolve_verified
 
 
 def snapshot(item):
@@ -92,13 +83,7 @@ def execute(client, group, op, state, save):
     if managed:
         signed_urls = {}
         for url, digest in zip(body['image_list'], body['image_digest_list']):
-            data = client.request('GET', '/file', params={
-                'dir': 'groupon-goods', 'bucket_type': 0, 'digest': digest,
-            }).get('data') or {}
-            signed = data.get('url')
-            if image_identity(signed) != url:
-                raise ValueError('图片文件与计划中的 CDN 路径不符，停止写入')
-            signed_urls[url] = signed
+            signed_urls[url] = resolve_verified(client, digest, url)
         body = deepcopy(body)
         body['cover'] = signed_urls[body['cover']]
         body['image_list'] = [signed_urls[url] for url in body['image_list']]

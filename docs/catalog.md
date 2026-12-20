@@ -28,7 +28,9 @@ python3 pintuanya.py upload-image /absolute/path/red.png
 python3 pintuanya.py image-status /absolute/path/red.png
 ```
 
-`image-status` 按本地文件 MD5 只读查询已有文件和审核任务，不申请上传凭据、不重新上传。输出 `usable` 才表示可使用；命令退出成功只表示查询成功。同一图片修改后 MD5 会改变，须使用对应文件回查。
+`upload-image` 输出 JSON，包含 `usable`、现行 CDN 的无签名 `url` 和文件 `digest`。CLI 按文件摘要取得现行 CDN 地址，并实测 HTTP 200 和完整 PNG/JPEG/WebP 后才返回 `usable: true`。输出的无签名路径供商品计划引用，执行时由 CLI 获取即时签名并验证，计划中不保存签名链接。
+
+`image-status` 按本地文件 MD5 只读查询已有文件和审核任务，不申请上传凭据、不重新上传。只在完成同样的下载验证后返回 `usable: true`。审核成功但文件或 CDN 暂不可用时，以同一文件回查。同一图片修改后 MD5 会改变。
 
 上传失败区分存储/回调失败、审核任务失败和审核未完成。存储 JSON 回调明确报错时立即停止，不再进入审核轮询；审核 `status=3` 时保留脱敏后的服务端原因，进入下述有界图片循环。`系统繁忙` 只是服务端错误文字，不能据此认定是限流，也不能排除内容审核问题。审核未完成或上传结果不确定时，先使用 `image-status` 回查，不能直接使用图片或反复上传。错误会包含文件 MD5 供定位，不输出上传 token 或完整响应。不持久化上传报错日志。
 
@@ -38,13 +40,13 @@ python3 pintuanya.py image-status /absolute/path/red.png
 python3 pintuanya.py upload-image original.png --fallback-image qr-covered.png --fallback-image wider-covered.png
 ```
 
-CLI 只在明确审核任务失败（`status=3`），或回调明确说明内容不符合规范/违规时，等待 5 秒后尝试下一张处理图；最多 3 张不同内容的图片。通过即返回可用 URL，不上传余下候选；无更多候选或全部失败则非零退出。相同 MD5 不重传。网络错误、上传结果不确定、审核等待中、登录失效不触发遮挡重传循环，仍应先回查。
+CLI 只在明确审核任务失败（`status=3`），或回调明确说明内容不符合规范/违规时，等待 5 秒后尝试下一张处理图；最多 3 张不同内容的图片。下载验证通过后返回图片资料，无更多候选或全部失败则非零退出。相同 MD5 不重传。网络错误、上传结果不确定、审核等待中、CDN 不可用及登录失效仍应先回查。
 
 图片判断和遮挡由调用 CLI 的 agent 完成，CLI 本身不具备视觉识别能力。agent 应检查实际存在的二维码、条码、露肤/裸体图案等可能触发审核的元素，仅把它们作为假设；优先完整实色覆盖可疑元素（二维码含周围留白），失败后扩大覆盖边缘，保留唱片颜色、作品和版本身份。不得凭“系统繁忙”断言是限流，也不能编造图片里没有的敏感元素。最多准备两张修复图并交给上述循环；原图加修复图合计最多 3 次，失败即停止反馈，不反复重启循环。如果遮挡会使商品版本无法辨识，应改用可靠的同版本商品图或暂停。此流程不自动创建或编辑商品，必须取得可用图片后再继续商品计划。
 
 图片上传使用网页相同的 MD5 去重、`/file/token`、七牛表单上传及审核流程；只上传 PNG/JPEG/WebP，最大 20 MB。只向存储服务发送限于该文件的 token，不发送拼团呀 Cookie。[七牛表单上传协议](https://developer.qiniu.com/kodo/1272/form-upload)。
 
-也可直接使用公开 HTTPS 图片地址。SKU 封面 URL 有 128 字符限制；新建单 SKU 使用第一张图作为封面。
+也可直接使用公开 HTTPS 图片地址。拼团呀上传的图使用 `assets.pintuanya.com` 文件路径和对应摘要；旧 `img.pintuanya.com` 地址不能用于新的创建或追加。新建使用第一张图作为封面。SKU 的输入封面地址最长 128 字符。
 
 ## 创建计划
 
@@ -56,13 +58,16 @@ CLI 只在明确审核任务失败（`status=3`），或回调明确说明内容
     "action": "create",
     "title": "Carly Rae Jepsen - Day and Night",
     "category_uuid": "实际分类UUID",
-    "images": ["https://img.pintuanya.com/groupon-goods/实际文件.png"],
+    "images": ["https://assets.pintuanya.com/groupon-goods/实际文件.png"],
+    "image_digest_list": ["<upload-image 输出的 digest>"],
     "variants": [
       {"name": "Opaque Apple Red - Vinyl", "price": "315"}
     ]
   }
 ]
 ```
+
+`images` 与 `image_digest_list` 按顺序对应。同一相册混用公共 HTTPS 外链时，外链的摘要用空字符串占位。某一规格单独指定 `images` 时，同样按顺序传入该规格的 `image_digest_list`。新建和追加在提交前验证现行 CDN 文件，提交后再次下载后台读回的新图；如果回查失败，保留执行状态并通过原计划回查。
 
 ```bash
 python3 pintuanya.py --group '拼团UUID' catalog-plan specs.json plans/create.json

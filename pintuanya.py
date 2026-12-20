@@ -789,7 +789,8 @@ def main(argv=None):
         order_ops.apply(client, document, args.plan, yes=args.yes, resume=args.resume)
     elif args.command == "upload-image":
         import catalog
-        print(catalog.upload_images(client, [args.image] + args.fallback_image))
+        print(json.dumps(catalog.upload_images(client, [args.image] + args.fallback_image),
+                         ensure_ascii=False, indent=2))
     elif args.command == "image-status":
         import catalog
         print(json.dumps(catalog.image_status(client, args.image), ensure_ascii=False, indent=2))

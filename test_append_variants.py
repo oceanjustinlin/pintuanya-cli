@@ -1,6 +1,6 @@
 from copy import deepcopy
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import catalog
 
@@ -64,6 +64,36 @@ class AppendVariantsTest(unittest.TestCase):
         self.assertEqual(op['body']['image_list'][0], op['body']['cover'])
         self.assertIn('https://example.com/old.jpg', op['body']['image_list'])
         self.assertIn('https://example.com/blue.jpg', op['body']['image_list'])
+
+    def test_managed_new_image_keeps_old_sku_and_verifies_readback(self):
+        original = existing()
+        old = 'https://assets.pintuanya.com/groupon-goods/old.jpg'
+        new = 'https://assets.pintuanya.com/groupon-goods/new.jpg'
+        digest = 'a' * 32
+        original.update(cover=old + '?token=old', image_list=[old + '?token=old'])
+        original['sku_list'][0]['cover'] = original['cover']
+        s = spec()
+        s.update(images=[new], image_digest_list=[digest])
+        c = self.client(original)
+        op = catalog.prepare(c, 'g', [s])[0]
+        self.assertNotIn('token=', str(op))
+        self.assertEqual(op['body']['image_digest_list'], [digest, ''])
+        after = self.after(op)
+        after.update(cover=new + '?token=readback',
+                     image_list=[new + '?token=readback', old + '?token=updated'])
+        after['sku_list'][0]['cover'] = old + '?token=updated'
+        after['sku_list'][1]['cover'] = new + '?token=readback'
+        c.category_goods.side_effect = [[original], [after]]
+        c.request.return_value = {'data': {'url': new + '?token=file', 'digest': digest}}
+        with patch('image_delivery.verify_download') as pre, patch('catalog.verify_download') as post:
+            state = {}
+            catalog.execute(c, 'g', op, state, Mock())
+        self.assertEqual(state['status'], 'done')
+        pre.assert_called_once_with(new + '?token=file')
+        post.assert_called_once_with(new + '?token=readback')
+        sent = c.request.call_args.kwargs['body']
+        self.assertEqual(sent['sku_list'][0]['cover'], old + '?token=old')
+        self.assertEqual(sent['sku_list'][1]['cover_digest'], digest)
 
     def test_unchanged_main_image_fails_append_verification(self):
         op = self.operation(); after = self.after(op)

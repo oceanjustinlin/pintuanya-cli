@@ -2,8 +2,11 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+import re
 import time
 from urllib.parse import urlsplit
+from image_delivery import (CDN, LEGACY_CDN, file_url, image_identity, is_current_cdn,
+                            resolve_verified, verify_download)
 
 
 IDENTITY_TTL = 30 * 60  # 计划查重后这段时间内执行，不再重复全量扫描
@@ -31,7 +34,10 @@ def create_body(group, spec):
         body = create_body(group, common)
         body['sku_list'] = []
         for name, variant in zip(names, variants):
-            one = create_body(group, {**common, **{k:v for k,v in variant.items() if k != 'name'}})
+            options = {**common, **{k:v for k,v in variant.items() if k != 'name'}}
+            if 'images' in variant and 'image_digest_list' not in variant:
+                options.pop('image_digest_list', None)
+            one = create_body(group, options)
             sku = one['sku_list'][0]
             sku['sku_info_list'] = [{'name':'默认规格', 'value':name}]
             body['sku_list'].append(sku)
@@ -54,21 +60,77 @@ def create_body(group, spec):
         raise ValueError('stock 必须为 0 至 100000 的整数；0 表示不限')
     if len(images[0]) > 128:
         raise ValueError('SKU 封面 URL 超过后台 128 字符限制，请使用短地址')
-    return {'groupon_uuid': group, 'goods_uuid': '', 'category_uuid': spec['category_uuid'],
+    body = {'groupon_uuid': group, 'goods_uuid': '', 'category_uuid': spec['category_uuid'],
             'title': title, 'unit': spec.get('unit', '张'), 'cover': images[0], 'image_list': images,
             'is_must_buy': 0, 'is_free_shipping': 0,
             'sku_list': [{'sku_uuid': '', 'cover': images[0], 'price': cents(str(spec['price'])),
                           'cost_price': 0, 'stock': stock, 'sku_number': '', 'is_freeze': 0}]}
+    if 'image_digest_list' in spec:
+        digests = spec['image_digest_list']
+        if (not isinstance(digests, list) or len(digests) != len(images)
+                or any(not isinstance(d, str) or (d and not re.fullmatch('[a-f0-9]{32}', d))
+                       for d in digests)):
+            raise ValueError('image_digest_list 必须逐张对应图片；外链使用空字符串')
+        body.update(image_digest_list=digests, cover_digest=digests[0])
+        body['sku_list'][0]['cover_digest'] = digests[0]
+    return body
+
+
+def managed_images(body):
+    files = {}
+    gallery = body['image_list']
+    digests = body.get('image_digest_list', [''] * len(gallery))
+    pairs = [*zip(gallery, digests), (body['cover'], body.get('cover_digest', '')),
+             *((sku['cover'], sku.get('cover_digest', '')) for sku in body['sku_list'])]
+    for url, digest in pairs:
+        host = urlsplit(url).hostname
+        if host == LEGACY_CDN:
+            raise ValueError('旧 CDN 地址不可用于新建；请用 upload-image 或 image-status 取得现行 CDN 地址和摘要')
+        if host == CDN:
+            if not digest or not is_current_cdn(url) or url != image_identity(url):
+                raise ValueError('拼团呀图片需要现行 CDN 无签名路径及对应摘要')
+            if url in files and files[url] != digest:
+                raise ValueError('同一 CDN 图片使用了不同摘要')
+            files[url] = digest
+        elif digest:
+            raise ValueError('外链图片的摘要必须为空')
+    return files
+
+
+def with_image_urls(body, urls):
+    request_body = deepcopy(body)
+    request_body['cover'] = urls.get(body['cover'], body['cover'])
+    request_body['image_list'] = [urls.get(url, url) for url in body['image_list']]
+    for sku in request_body['sku_list']:
+        if sku.get('cover'):
+            sku['cover'] = urls.get(sku['cover'], sku['cover'])
+    return request_body
 
 
 def matches(item, body):
+    from goods_images import snapshot
+    item = snapshot(item)
+    body = snapshot(body)
     return (all(item.get(k) == body.get(k) for k in ('title','category_uuid','cover','image_list','unit'))
+            and all(item.get(k, body[k]) == body[k]
+                    for k in ('cover_digest', 'image_digest_list') if k in body)
             and item.get('is_offline') == 0
             and item.get('sku_attr_list') == body.get('sku_attr_list')
             and len(item.get('sku_list') or []) == len(body['sku_list'])
             and all(all(actual.get(k) == expected.get(k)
                         for k in ('price','stock','is_freeze','cover','sku_info_list'))
+                    and ('cover_digest' not in expected
+                         or actual.get('cover_digest', expected['cover_digest']) == expected['cover_digest'])
                     for actual, expected in zip(item['sku_list'],body['sku_list'])))
+
+
+def verify_created_images(item, paths=None):
+    urls = [item['cover'], *item['image_list'], *(sku['cover'] for sku in item['sku_list'])]
+    for url in dict.fromkeys(urls):
+        if urlsplit(url or '').hostname == LEGACY_CDN and paths is None:
+            raise ValueError('商品已创建，但回查仍使用旧 CDN；请修复原商品图片，不要再次创建')
+        if url and is_current_cdn(url) and (paths is None or image_identity(url) in paths):
+            verify_download(url)
 
 
 def freeze_sku_body(group, before, sku_uuid):
@@ -180,18 +242,23 @@ def execute(client, group, op, state, save):
         if resuming:
             if len(same) != 1 or not matches(same[0], body):
                 raise ValueError('创建结果不确定或已变化；停止且不重复创建，请人工核对')
+            verify_created_images(same[0])
             state.update(status='done', goods_uuid=same[0]['goods_uuid']); save(); return
         if same:
             raise ValueError('同名商品已存在；核对原规格并追加规格，相同规格不重复添加，停止创建')
         if recheck:
             from listing_identity import reject_existing_work
             reject_existing_work(body['title'], items)
+        files = managed_images(body)
+        urls = {url: resolve_verified(client, digest, url) for url, digest in files.items()}
+        request_body = with_image_urls(body, urls) if urls else body
         state['status'] = 'sending'; save()
-        client.request('POST', '/groupon/goods', body=body)
+        client.request('POST', '/groupon/goods', body=request_body)
         items = client.category_goods(group, body['category_uuid'])
         same = [g for g in items if g['title'] == body['title']]
         if len(same) != 1 or not matches(same[0], body):
             raise ValueError('创建请求已发送但回查不一致；禁止重复创建')
+        verify_created_images(same[0])
         state.update(status='done', goods_uuid=same[0]['goods_uuid']); save()
         return
     uid = op['goods_uuid']
@@ -257,6 +324,7 @@ def prepare(client, group, specs):
             if not spec.get('variants'):
                 raise ValueError('上架必须使用非空 variants；单个版本也需显式规格')
             body = create_body(group,spec)
+            managed_images(body)
             if body['category_uuid'] not in categories or body['title'] in seen_titles:
                 raise ValueError('分类不存在或创建标题重复')
             if any(candidate_kind(body['title'], title) for title in seen_titles):
@@ -314,6 +382,9 @@ def prepare(client, group, specs):
             elif action == 'append-variants':
                 import append_variants
                 op['body'] = append_variants.build(group, before, spec)
+                if 'image_digest_list' in op['body']:
+                    from goods_images import snapshot
+                    op.update(before=snapshot(before), body=snapshot(op['body']))
             elif action == 'category':
                 if spec['category_uuid'] not in categories: raise ValueError('目标分类不存在')
                 op['category_uuid'] = spec['category_uuid']
@@ -440,11 +511,26 @@ def audit_result(client, md5, secrets=()):
 def image_status(client, path):
     """Read-only recovery: no token request or storage upload."""
     _, _, md5 = image_file(path)
-    existing = client.request('GET', '/file', params={'dir': 'groupon-goods', 'digest': md5}).get('data') or {}
-    if existing.get('url'):
-        return {'digest': md5, 'stage': 'existing_file', 'status': 2,
-                'usable': True, 'url': existing['url'], 'reason': ''}
-    return audit_result(client, md5)
+    try:
+        url = file_url(client, md5)
+        if url:
+            return verified_upload(md5, url)
+    except ValueError as error:
+        from pintuanya import LoginError
+        if isinstance(error, LoginError):
+            raise
+        return {'digest': md5, 'stage': 'cdn', 'usable': False, 'reason': str(error)}
+    result = audit_result(client, md5)
+    if result['usable']:
+        result.update(stage='cdn', usable=False, reason='审核通过，现行 CDN 文件尚不可查',
+                      next_step='稍后用 image-status 回查')
+    return result
+
+
+def verified_upload(md5, url):
+    verify_download(url)
+    return {'digest': md5, 'stage': 'cdn', 'status': 2, 'usable': True,
+            'url': image_identity(url), 'reason': ''}
 
 
 def upload_image(client, path):
@@ -454,9 +540,9 @@ def upload_image(client, path):
     import urllib.request
     import os
     data, suffix, md5 = image_file(path)
-    existing = client.request('GET','/file',params={'dir':'groupon-goods','digest':md5}).get('data') or {}
-    if existing.get('url'):
-        return existing['url']
+    existing = file_url(client, md5)
+    if existing:
+        return verified_upload(md5, existing)
     token = client.request('POST','/file/token',body={'dir':'groupon-goods','digest':md5,'suffix':suffix}).get('data') or {}
     if not token.get('token') or not token.get('key'):
         raise ValueError('未获取到上传凭据')
@@ -491,7 +577,10 @@ def upload_image(client, path):
     for _ in range(10):
         status = audit_result(client, md5, (token['token'],))
         if status['usable']:
-            return 'https://img.pintuanya.com/' + key
+            url = file_url(client, md5)
+            if not url:
+                raise ValueError(f'图片已审核，现行 CDN 文件尚不可查；digest={md5}；稍后用 image-status 回查')
+            return verified_upload(md5, url)
         if status['status'] == 3:
             raise ImageAuditFailed(status)
         time.sleep(1)
