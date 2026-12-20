@@ -217,8 +217,9 @@ def execute(client, group, op, state, save):
         # TOP/BOTTOM are absolute moves, so an interrupted request can be reconciled.
         if current.get('is_offline') != 0:
             raise ValueError('排序只支持上架中商品')
+        from goods_images import snapshot
         def content(item):
-            return {k:v for k,v in item.items() if k != 'sorting'}
+            return {k:v for k,v in snapshot(item).items() if k != 'sorting'}
         if content(current) != content(before):
             raise ValueError('商品状态与计划不符')
         # A later TOP in this plan may have moved this already completed item.
@@ -308,6 +309,8 @@ def prepare(client, group, specs):
             elif action == 'images':
                 import goods_images
                 op['body'] = goods_images.build(group, before, spec)
+                if 'cover_digest' in op['body']:
+                    op['before'] = goods_images.snapshot(before)
             elif action == 'append-variants':
                 import append_variants
                 op['body'] = append_variants.build(group, before, spec)
@@ -316,6 +319,8 @@ def prepare(client, group, specs):
                 op['category_uuid'] = spec['category_uuid']
             else:
                 if spec['direction'] not in ('TOP','BOTTOM'): raise ValueError('仅支持 TOP/BOTTOM 绝对排序')
+                from goods_images import snapshot
+                op['before'] = snapshot(before)
                 op['direction'] = spec['direction']
             operations.append(op)
         else: raise ValueError('不支持的目录动作')
