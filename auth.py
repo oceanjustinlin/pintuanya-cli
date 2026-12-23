@@ -51,15 +51,18 @@ def run_command(args, config, client_class):
     if args.command == 'auth-login':
         session = LoginSession(device, os.getenv('PINTUANYA_TRANSPORT', 'curl'), os.getenv('PINTUANYA_RESOLVE_IP'))
         scan_login(session, device, config.save, verify, timeout=args.timeout, qr_output=args.qr_output)
+        spawned = False
         try:
             import order_report
-            order_report.trigger_after_login(
+            spawned = order_report.trigger_after_login(
                 config,
                 disabled=getattr(args, 'no_report', False),
                 output=sys.stdout,
             )
         except Exception:
             pass
+        import rotation
+        rotation.login_hook(config, delay=30 if spawned else 0)
         return
     if args.clipboard:
         result = subprocess.run(['/usr/bin/pbpaste'], capture_output=True, text=True, check=False)
@@ -76,3 +79,5 @@ def run_command(args, config, client_class):
     cookie = verify(cookie, device)
     config.save(cookie, device)
     print(f'Cookie 已验证并保存至配置文件: {config.path}')
+    import rotation
+    rotation.login_hook(config)

@@ -591,6 +591,10 @@ def execute_operations(client, plan, pending, current, handle, done):
             error_type = LoginError if isinstance(error, LoginError) else ValueError
             raise error_type(f"已完成 {done}/{total} 项；在 {action} {uid} 停止: {message}") from None
         append_execution_log(handle, plan, index, op, "done")
+        if action in ("unlock", "publish"):
+            import rotation
+            unlocked = [key for key, frozen in op["before"].items() if frozen] if action == "unlock" else []
+            rotation.record_event(group, uid, action, [plan.get("sha256"), index], unlocked)
         done += 1
         print(f"完成 {done}/{total}: {action} {uid}")
 

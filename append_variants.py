@@ -116,13 +116,16 @@ def execute(client, group, op, state, save):
     def current():
         return next((g for g in client.category_goods(group, before['category_uuid'])
                      if g['goods_uuid'] == before['goods_uuid']), None)
+    def added_ids(item):
+        prior = {s['sku_uuid'] for s in before['sku_list']}
+        return [s['sku_uuid'] for s in item['sku_list'] if s['sku_uuid'] not in prior]
     item = current()
     if state.get('status'):
         if not item or not matches(item, before, body):
             raise ValueError('追加结果不确定或已变化；仅回查，不重复 PUT')
         if managed:
             verify_created_images(item, files)
-        state['status'] = 'done'; save(); return
+        state['status'] = 'done'; save(); return added_ids(item)
     if not item or (snapshot(item) if managed else item) != before:
         raise ValueError('商品或销售状态与追加计划不符，停止写入')
     request_body = body
@@ -140,3 +143,4 @@ def execute(client, group, op, state, save):
     if managed:
         verify_created_images(item, files)
     state['status'] = 'done'; save()
+    return added_ids(item)

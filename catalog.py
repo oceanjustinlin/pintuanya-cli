@@ -418,7 +418,18 @@ def run(client, document, path, yes=False):
         temporary.replace(state_path)
     for index, op in enumerate(document['operations']):
         item = state['items'].setdefault(str(index),{})
-        execute(client,group,op,item,save)
+        done = item.get('status') == 'done'
+        result = execute(client,group,op,item,save)
+        if not done and item.get('status') == 'done':
+            kind = op['action']
+            restocked = kind == 'stock' and any(
+                sku['sku_uuid'] == op['sku_uuid'] and 0 < sku['stock'] < op['stock']
+                for sku in op['before']['sku_list'])
+            if kind in ('create', 'append-variants') or restocked:
+                import rotation
+                rotation.record_event(group, item.get('goods_uuid') or op.get('goods_uuid'),
+                                      kind, [checksum, index],
+                                      [op['sku_uuid']] if restocked else (result or []))
         print(json.dumps({'index':index,**item},ensure_ascii=False))
 
 
