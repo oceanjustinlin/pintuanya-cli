@@ -1,19 +1,22 @@
-# Mac 自动唤起微信授权
+# Mac 按需登录
 
-服务器明确拒绝登录时，Mac 会打开独立 Chrome 窗口。点击「快捷登录」，在 Mac 微信确认授权即可。CLI 会自动同步到服务器的 `~/pintuanya-cli/.env`，独立进程回查通过后，沿用服务器的订单邮件和商品轮转规则。
+在 Mac 发起服务器业务命令时，CLI 先检查服务器登录态。登录有效就直接执行，明确失效才打开独立 Chrome 窗口。点击「快捷登录」，在 Mac 微信确认后，CLI 会自动同步到服务器的 `~/pintuanya-cli/.env`，独立进程回查通过后继续执行原命令。
 
-换电脑时按[换机交接](#换机交接)操作，避免两台 Mac 同时弹窗。
+换电脑时按[换机交接](#换机交接)操作。新机不需要安装定时任务。
 
-## 启用和停用
+## 日常使用和旧版停用
 
-先按 [快捷登录说明](../README.md#mac-微信快捷授权并同步服务器) 准备项目虚拟环境、Google Chrome 和 SSH 别名，并确认可以手动登录。在 Mac 项目目录运行以下命令，将 `my-server` 替换为实际别名。
+先按 [快捷登录说明](../README.md#mac-微信快捷授权并同步服务器) 准备项目虚拟环境、Google Chrome 和 SSH 别名。在 Mac 项目目录运行以下命令，将 `my-server` 替换为实际别名。
 
 ```bash
-.venv/bin/python relogin.py probe my-server
-.venv/bin/python relogin.py install my-server
+.venv/bin/python relogin.py run my-server orders --limit 5
+.venv/bin/python relogin.py run my-server --group '拼团名称' list --query '商品标题'
+.venv/bin/python relogin.py run my-server catalog-plan --help
 ```
 
-每个 Mac 用户安装一次。定时任务直接调用当前目录的代码和虚拟环境。移动项目、切换到缺少该功能的分支或更换服务器前，请先停用。
+上货时把原命令的 `python3 pintuanya.py` 换成 `.venv/bin/python relogin.py run my-server`，沿用原计划预览、确认、执行和回查流程。图片、计划和导出路径都在服务器上，相对路径从服务器的 `~/pintuanya-cli` 开始。直接运行服务器上的 `pintuanya.py` 不会唤起 Mac。
+
+装过旧版定时检查的 Mac 在原项目目录执行一次以下命令，移除旧任务。不要再运行 `install`。
 
 ```bash
 .venv/bin/python relogin.py uninstall
@@ -21,22 +24,22 @@
 
 ## 运行规则
 
-- Mac 用户登录桌面后，由 LaunchAgent 启动检查，之后每 15 分钟通过 SSH 让服务器执行只读登录检查。Mac 睡眠、关机、退出桌面或离线时无法正常唤起授权。
-- 仅在服务器明确返回登录失效标记且退出码为 2 时打开浏览器。网络故障、缺少配置、SSH 失败不会触发授权。
-- 授权总超时为 360 秒。同一主机的自动检查互斥。取消或失败后，从上次唤起算起 1 小时内不再自动弹窗。其间检测到登录有效会清除等待状态。需要立即恢复时可直接使用第一阶段手动命令。
-- 检查只读取服务器登录状态。Mac 本地只保留防重复标记，不记录登录凭据。服务器无需主动连接 Mac。
+- Mac 空闲时不轮询，开机不检查。服务器凌晨的商品轮转仍独立运行，登录失效时保留待办，等下次正常登录后检查补跑。
+- 网络故障、缺少配置、SSH 失败均不会触发授权。授权超时为 360 秒，取消、失败或已有同一主机的授权进行中，本次业务命令不会执行。
+- 业务命令只执行一次。执行途中失效或断网时，先回查写入结果，再按原计划续跑。
+- 正常授权成功后沿用服务器的订单邮件和商品轮转规则。已有有效登录时的查询不会触发首登邮件。当天没有重新登录，就不会因按需检查发送订单邮件。
 
 ## 查看状态
 
 ```bash
-launchctl print "gui/$(id -u)/com.pintuanya.cli.relogin" | grep -E 'state =|runs =|exit code|interval'
+.venv/bin/python relogin.py probe my-server
 ```
 
-定时任务两次运行之间显示 `not running` 属正常现象。最近退出码 0 表示检查通过、已恢复或已有同主机检查在运行，1 表示检查未能确认状态，2 表示登录失效且尚未恢复。用 `probe` 可立即复查，不会打开浏览器。
+`probe` 只检查一次，不打开浏览器。退出码 0 表示登录有效，1 表示无法确认状态，2 表示服务器拒绝登录。
 
 ## 换机交接
 
-服务器保留拼团呀登录态、QQ SMTP 配置、每日发送记录和商品轮转状态。新 Mac 只接手定时检查和微信授权。不要复制旧机的 `.env`、SSH 私钥、Chrome 用户目录、虚拟环境或 LaunchAgent 文件。以下命令中的 `my-server` 均替换为自己的 SSH 别名。
+服务器保留拼团呀登录态、QQ SMTP 配置、每日发送记录和商品轮转状态。新 Mac 只需要能发起业务命令并完成微信授权。不要复制旧机的 `.env`、SSH 私钥、Chrome 用户目录、虚拟环境或 LaunchAgent 文件。以下命令中的 `my-server` 均替换为自己的 SSH 别名。
 
 ### 1. 旧机归还前，先打通新机的 SSH
 
@@ -76,24 +79,25 @@ ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes my-server 'cd ~/pintuanya-c
 
 ### 2. 新机先验证，再切换
 
-把含有 `relogin.py` 的源码包解压到 `~/pintuanya-cli`，或检出包含该文件的 Git 分支。选择固定路径，避免放在后台任务无权访问的目录。进入项目根目录执行以下命令。
+在新 Mac 拉取最新 `main`，然后准备独立虚拟环境。如果已有仓库，在原目录更新即可，跳过克隆。
 
 ```bash
+git clone https://github.com/oceanjustinlin/pintuanya-cli.git ~/pintuanya-cli
 cd ~/pintuanya-cli
 python3 -m venv .venv
 .venv/bin/python -m pip install playwright
 .venv/bin/python relogin.py probe my-server
 ```
 
-看到「无法确认登录状态」时，先解决 SSH、网络或配置问题。看到「登录被拒绝」时，用 [Mac 快捷授权](../README.md#mac-微信快捷授权并同步服务器)恢复。已有有效登录可直接切换。需要单独验收微信授权时，以下命令会更新服务器凭据，但跳过本次订单邮件和轮转，不适用于日常登录。
+看到「无法确认登录状态」时，先解决 SSH、网络或配置问题。看到「登录被拒绝」时，下一步的业务命令会自动唤起授权。需要单独验收微信授权时，以下命令会更新服务器凭据，但跳过本次订单邮件和轮转，不适用于日常登录。
 
 ```bash
 .venv/bin/python pintuanya.py --no-env-file auth-login --wechat-desktop --remote my-server --timeout 360 --no-hooks
 ```
 
-### 3. 停旧机、启新机、验收
+### 3. 新机验收和旧机停用
 
-1. 在旧机原项目目录运行 `.venv/bin/python relogin.py uninstall`。若旧机已经归还，先通过服务器管理入口撤销旧机独有的 SSH 公钥。
-2. 在新机项目目录运行 `.venv/bin/python relogin.py install my-server`。按上方「查看状态」确认至少运行一次、最近退出码为 0，再用 `probe` 确认「登录有效」。首次安装会立即检查。
-3. 新机失败且旧机仍可用时，先停用新机任务，再在旧机重新运行安装命令。新机验收通过后，归还旧机前撤销旧机独有的 SSH 公钥，保留其他设备使用的公钥。
-4. 下次真实失效时确认新机弹出微信授权，授权后服务器恢复登录。当天首次正常登录后，核对服务器 `data/procurement-reconciliation/order-report.log` 的成功记录和收件箱。只读检查不会触发邮件，不要用手动发信命令测试每日去重。
+1. 若旧机仍有定时任务，先在旧机原项目目录运行 `.venv/bin/python relogin.py uninstall`。已卸载则跳过。
+2. 在新机运行 `.venv/bin/python relogin.py run my-server check`。已有有效登录时应直接返回拼团总数，失效时应在新机弹出微信授权，确认后继续检查。无需为了验收主动退出登录。
+3. 新机暂时不可用时，仍可在旧机按需执行命令。新机验收通过后，归还旧机前撤销旧机独有的 SSH 公钥，保留其他设备使用的公钥。若旧机已经归还，通过服务器管理入口处理。
+4. 当天首次正常登录后，核对服务器 `data/procurement-reconciliation/order-report.log` 的成功记录和收件箱。不要用手动发信命令测试每日去重。

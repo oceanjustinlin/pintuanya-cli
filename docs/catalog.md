@@ -20,7 +20,9 @@
 
 ## 登录与图片
 
-Mac 快捷授权使用 `.venv/bin/python pintuanya.py --no-env-file auth-login --wechat-desktop --remote my-server`。仅更新 SSH 别名指向的服务器 `~/pintuanya-cli/.env`，独立进程回查通过后沿用服务器现有登录任务。验收时可加 `--no-hooks` 跳过本次邮件和商品轮转。安装及故障处理见 [README](../README.md#mac-微信快捷授权并同步服务器)。
+在 Mac 操作服务器商品时，通过 `.venv/bin/python relogin.py run my-server` 加原业务参数[按需登录](desktop-relogin.md)。文件路径以服务器工作目录为准。
+
+主动发起 Mac 快捷授权使用 `.venv/bin/python pintuanya.py --no-env-file auth-login --wechat-desktop --remote my-server`。仅更新 SSH 别名指向的服务器 `~/pintuanya-cli/.env`，独立进程回查通过后沿用服务器现有登录任务。验收时可加 `--no-hooks` 跳过本次邮件和商品轮转。安装及故障处理见 [README](../README.md#mac-微信快捷授权并同步服务器)。
 
 继续使用环境变量 `PINTUANYA_COOKIE` 和可选的 `PINTUANYA_DEVICE_ID`。CLI 默认自动加载项目 `.env`，其中 Cookie 与设备 ID 优先于外部旧变量，不再读取钥匙串。`auth-login` 微信扫码并校验后保存到 `.env`；`auth-save --clipboard` 可从 macOS 剪贴板导入，验证后保存同一文件。`auth-status` 显示来源并检查登录。仅外部环境模式使用 `--no-env-file`；该模式不保存凭据。详情见 README 的登录章节。不要把凭据写入计划或 Git。
 

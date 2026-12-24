@@ -1,4 +1,7 @@
 import fcntl
+import io
+import shlex
+from contextlib import redirect_stderr
 from pathlib import Path
 import subprocess
 import tempfile
@@ -27,33 +30,52 @@ class ReloginTest(unittest.TestCase):
     def test_timeout_or_missing_ssh_does_not_prompt(self):
         for error in (subprocess.TimeoutExpired('ssh', 50), OSError()):
             with patch('subprocess.run', side_effect=error) as ssh:
-                self.assertEqual(relogin.run('example'), 1)
+                self.assertEqual(relogin.run('example', ['orders']), 1)
                 ssh.assert_called_once()
 
-    def test_cancelled_prompt_cooldown_and_manual_recovery(self):
-        with patch.object(relogin, 'probe', side_effect=[2, 2, 0, 2]), \
-                patch('subprocess.run', return_value=subprocess.CompletedProcess([], 1)) as login:
-            self.assertEqual(relogin.run('example'), 2)
-            self.assertEqual(relogin.run('example'), 2)
-            login.assert_called_once()
-            self.assertEqual(relogin.run('example'), 0)
-            self.assertEqual(relogin.run('example'), 2)
-            self.assertEqual(login.call_count, 2)
-            self.assertEqual(login.call_args.args[0][2:], [
+    def test_no_background_entry_or_empty_run(self):
+        with patch('subprocess.run') as ssh, redirect_stderr(io.StringIO()):
+            for args in [['install', 'example'], ['run', 'example'], ['run', 'example', 'auth-login'],
+                         ['run', 'example', 'orders', '--env-file', 'alt'], ['run', '-bad', 'orders']]:
+                with self.assertRaises(SystemExit):
+                    relogin.main(args)
+            ssh.assert_not_called()
+
+    def test_valid_session_runs_once_and_preserves_arguments(self):
+        command = ['--group', 'group A', 'list', '--query', "a'; echo nope"]
+        with patch.object(relogin, 'probe', return_value=0), patch('subprocess.run') as ssh:
+            ssh.return_value.returncode = 0
+            self.assertEqual(relogin.main(['run', 'example', *command]), 0)
+            ssh.assert_called_once()
+            self.assertEqual(shlex.split(ssh.call_args.args[0][-1])[-len(command):], command)
+
+    def test_login_before_business_and_no_replay_on_failure(self):
+        with patch.object(relogin, 'probe', return_value=2), patch('subprocess.run') as call:
+            call.side_effect = [subprocess.CompletedProcess([], code) for code in (0, 2)]
+            self.assertEqual(relogin.run('example', ['catalog-apply', 'plan.json']), 2)
+            self.assertEqual(call.call_count, 2)
+            self.assertEqual(call.call_args_list[0].args[0][2:], [
                 '--no-env-file', 'auth-login', '--wechat-desktop', '--remote', 'example',
                 '--timeout', '360'])
+            self.assertTrue(call.call_args.args[0][-1].endswith('catalog-apply plan.json'))
 
-    def test_retry_after_cooldown_and_clear_stamp(self):
-        self.stamp.write_text('pending')
-        with patch.object(relogin, 'probe', return_value=2), \
-                patch('time.time', return_value=self.stamp.stat().st_mtime + relogin.COOLDOWN), \
-                patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as login:
-            self.assertEqual(relogin.run('example'), 0)
+    def test_cancelled_login_stops_business(self):
+        with patch.object(relogin, 'probe', return_value=2), patch('subprocess.run') as login:
+            login.return_value.returncode = 1
+            self.assertEqual(relogin.run('example', ['apply', 'plan.json']), 2)
             login.assert_called_once()
-            self.assertEqual(self.stamp.stat().st_size, 0)
 
-    def test_concurrent_run_skips_check(self):
-        with self.stamp.open('a') as lock, patch.object(relogin, 'probe') as check:
+    def test_concurrent_run_stops_before_business(self):
+        with self.stamp.open('a') as lock, patch('subprocess.run') as call:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            self.assertEqual(relogin.run('example'), 0)
-            check.assert_not_called()
+            self.assertEqual(relogin.run('example', ['orders']), 1)
+            call.assert_not_called()
+
+    def test_remove_legacy_schedule(self):
+        plist = self.stamp.with_suffix('.plist')
+        plist.touch()
+        with patch.object(relogin, 'PLIST', plist), patch('subprocess.run') as call:
+            call.return_value.returncode = 0
+            self.assertEqual(relogin.main(['uninstall']), 0)
+            self.assertEqual(call.call_args.args[0][:2], ['launchctl', 'bootout'])
+            self.assertFalse(plist.exists())

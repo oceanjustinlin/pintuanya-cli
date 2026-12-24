@@ -1,22 +1,23 @@
-"""Mac LaunchAgent for checking a remote CLI and requesting interactive login."""
+"""按需使用 Mac 微信授权，执行服务器上的拼团呀命令。"""
 import argparse
 import fcntl
 import os
 from pathlib import Path
-import plistlib
 import re
 import shlex
 import subprocess
 import sys
-import time
 
 ROOT = Path(__file__).resolve().parent
 PYTHON = ROOT / '.venv/bin/python'
 LABEL = 'com.pintuanya.cli.relogin'
 PLIST = Path.home() / 'Library/LaunchAgents' / (LABEL + '.plist')
 STATE = Path.home() / 'Library/Application Support' / LABEL
-INTERVAL = 15 * 60
-COOLDOWN = 60 * 60
+SSH = ['/usr/bin/ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+       '-o', 'ConnectTimeout=10']
+BUSINESS = {'groups', 'check', 'categories', 'catalog-list', 'upload-image', 'image-status',
+            'catalog-plan', 'catalog-apply', 'list', 'get', 'export', 'plan', 'plan-category-lock',
+            'apply', 'orders', 'orders-export', 'order-plan', 'order-apply'}
 
 # Use Client.check without a persistence callback. Only an explicit LoginError
 # may wake Chrome. A shell failure or Python argument error can also exit 2.
@@ -41,8 +42,7 @@ def probe(remote):
     command = 'cd ~/pintuanya-cli && python3 -B -c ' + shlex.quote(PROBE)
     try:
         result = subprocess.run(
-            ['/usr/bin/ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
-             '-o', 'ConnectTimeout=10', remote, command],
+            [*SSH, remote, command],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=50)
     except (OSError, subprocess.TimeoutExpired):
         return 1
@@ -54,69 +54,73 @@ def probe(remote):
     return 1
 
 
-def run(remote):
+def ensure_login(remote):
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    stamp = STATE / remote
-    with stamp.open('a') as lock:
+    with (STATE / remote).open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return 0
+            print('已有登录检查或授权正在进行，本次未执行业务命令', file=sys.stderr)
+            return 1
         status = probe(remote)
         if status == 0:
-            if stamp.stat().st_size:
-                lock.truncate(0)
             return 0
         if status != 2:
+            print('无法确认服务器登录状态，请检查 SSH、网络和配置', file=sys.stderr)
             return 1
-        if stamp.stat().st_size and time.time() - stamp.stat().st_mtime < COOLDOWN:
-            return 2
-        lock.truncate(0)
-        lock.write('pending')
-        lock.flush()
+        # Keep stdout clean for JSON/CSV consumers.
         result = subprocess.run(
             [str(PYTHON), str(ROOT / 'pintuanya.py'), '--no-env-file', 'auth-login',
              '--wechat-desktop', '--remote', remote, '--timeout', '360'],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if result.returncode:
-            return 2
-        lock.truncate(0)
-        return 0
+            stdin=subprocess.DEVNULL, stdout=sys.stderr)
+        return 2 if result.returncode else 0
 
 
-def install(remote):
-    if sys.platform != 'darwin' or not PYTHON.is_file():
-        raise SystemExit('请在 Mac 项目目录先安装 .venv 和 Playwright')
-    subprocess.run([str(PYTHON), '-c', 'import playwright.sync_api'], check=True)
-    settings = dict(Label=LABEL, RunAtLoad=True, StartInterval=INTERVAL,
-                    LimitLoadToSessionType='Aqua',
-                    ProgramArguments=[str(PYTHON), str(ROOT / 'relogin.py'), 'run', remote])
-    PLIST.parent.mkdir(parents=True, exist_ok=True)
-    with PLIST.open('xb') as handle:
-        plistlib.dump(settings, handle)
-    subprocess.run(['launchctl', 'bootstrap', f'gui/{os.getuid()}', str(PLIST)], check=True)
-    print('已启用自动登录检查')
+def run(remote, command):
+    status = ensure_login(remote)
+    if status:
+        return status
+    # Never replay a business command, even on login failure or lost SSH.
+    shell = 'cd ~/pintuanya-cli && exec python3 pintuanya.py ' + shlex.join(command)
+    return subprocess.run([*SSH, remote, shell]).returncode
 
 
-def main():
+def uninstall():
+    service = f'gui/{os.getuid()}/{LABEL}'
+    if subprocess.run(['launchctl', 'print', service], capture_output=True).returncode == 0:
+        subprocess.run(['launchctl', 'bootout', service], check=True)
+    PLIST.unlink(missing_ok=True)
+    print('旧版定时检查已停用')
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['probe', 'run', 'install', 'uninstall'])
-    parser.add_argument('remote', nargs='?')
-    args = parser.parse_args()
+    actions = parser.add_subparsers(dest='action', required=True)
+    actions.add_parser('uninstall', help='移除旧版 Mac 定时任务')
+    actions.add_parser('probe', help='只读检查，不唤起授权').add_argument('remote')
+    business = actions.add_parser('run', help='按需登录并执行服务器业务命令')
+    business.add_argument('remote')
+    business.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
     if args.action == 'uninstall':
-        if args.remote:
-            parser.error('uninstall 无须指定主机')
-        subprocess.run(['launchctl', 'bootout', f'gui/{os.getuid()}/{LABEL}'], check=True)
-        PLIST.unlink()
+        uninstall()
         return 0
-    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', args.remote or ''):
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', args.remote):
         parser.error('请指定有效 SSH 别名')
-    if args.action == 'install':
-        install(args.remote)
-        return 0
-    status = probe(args.remote) if args.action == 'probe' else run(args.remote)
-    print(['登录有效', '无法确认登录状态', '登录被拒绝，尚未恢复'][status])
-    return status
+    if args.action == 'probe':
+        status = probe(args.remote)
+        print(['登录有效', '无法确认登录状态', '登录被拒绝，尚未恢复'][status])
+        return status
+    command = args.command
+    if command[:1] == ['--group']:
+        command = command[2:]
+    elif command and command[0].startswith('--group='):
+        command = command[1:]
+    if not command or command[0] not in BUSINESS:
+        parser.error('请指定业务命令，例如 run my-server orders --limit 5')
+    if any(arg.startswith(('--env-file', '--no-env-file')) for arg in args.command):
+        parser.error('按需登录仅支持服务器默认配置')
+    return run(args.remote, args.command)
 
 
 if __name__ == '__main__':
