@@ -93,6 +93,7 @@ class Client:
         self.cookies = None
         self.persist_cookie = None
         self.timeout = 30
+        self.recover_login = None
 
     def receive_cookies(self, url, headers):
         if headers is not None and hasattr(headers, 'get_all') and headers.get_all('Set-Cookie'):
@@ -103,6 +104,19 @@ class Client:
             self.cookie = self.cookies.header()
 
     def request(self, method, path, *, params=None, body=None):
+        try:
+            return self._request(method, path, params=params, body=body)
+        except LoginError:
+            if self.recover_login is None:
+                raise
+            recover, self.recover_login = self.recover_login, None
+            if not recover():
+                raise LoginError("登录失效，Mac 未连接或未完成授权。请恢复登录后回查原计划") from None
+            if method != "GET":
+                raise LoginError("登录已恢复，写请求已发出，未重发。请先回查原计划再续跑") from None
+            return self._request(method, path, params=params, body=body)
+
+    def _request(self, method, path, *, params=None, body=None):
         url = BASE + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
@@ -776,6 +790,9 @@ def main(argv=None):
     client = Client(cookie)
     if config.source == '配置文件':
         client.persist_cookie = lambda updated: config.save(updated, client.device_id)
+        if config.path == auth_config.DEFAULT_ENV and args.command != "check":
+            import login_bridge
+            client.recover_login = lambda: login_bridge.recover(client, config)
     if args.command in ("orders", "orders-export"):
         import orders
         orders.run(client, resolve_group(client, args.group), args)

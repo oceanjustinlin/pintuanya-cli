@@ -39,7 +39,7 @@ python3 -m venv .venv
 
 回查通过后仅服务器按现有规则触发邮件和商品轮转。`--no-report` 仅跳过订单上报，`--no-hooks` 本次跳过两项任务，仍会正式保存服务器凭据。默认总超时 180 秒，可传 `--timeout 360`，最多 600 秒。SSH 中断或保存后回查失败时，先执行 `ssh my-server 'cd ~/pintuanya-cli && python3 pintuanya.py auth-status'`。如微信未提供快捷登录，可在服务器目录运行原扫码命令。
 
-日常查询和上货使用 [Mac 按需登录](docs/desktop-relogin.md)，例如 `.venv/bin/python relogin.py run my-server orders --limit 5`。仅在执行命令且服务器明确拒绝登录时唤起微信。已安装旧版定时检查的 Mac 请运行一次 `.venv/bin/python relogin.py uninstall`。新设备见[换机交接](docs/desktop-relogin.md#换机交接)。
+日常查询和上货使用 [Mac 按需登录](docs/desktop-relogin.md)，例如 `.venv/bin/python relogin.py run my-server orders --limit 5`。仅在执行命令且服务器明确拒绝登录时唤起微信。已安装旧版定时检查的 Mac 请运行一次 `.venv/bin/python relogin.py uninstall`。要让云端 agent 上货时也能请求微信授权，在 Mac 运行一次 `.venv/bin/python relogin.py install my-server` 建立 SSH 监听。空闲时不检查拼团呀。新设备见[换机交接](docs/desktop-relogin.md#换机交接)。
 
 #### 微信扫码登录
 

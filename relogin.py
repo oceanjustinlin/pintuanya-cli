@@ -4,6 +4,7 @@ import fcntl
 import os
 from pathlib import Path
 import re
+import plistlib
 import shlex
 import subprocess
 import sys
@@ -11,7 +12,8 @@ import sys
 ROOT = Path(__file__).resolve().parent
 PYTHON = ROOT / '.venv/bin/python'
 LABEL = 'com.pintuanya.cli.relogin'
-PLIST = Path.home() / 'Library/LaunchAgents' / (LABEL + '.plist')
+BRIDGE = 'com.pintuanya.cli.bridge'
+AGENTS = Path.home() / 'Library/LaunchAgents'
 STATE = Path.home() / 'Library/Application Support' / LABEL
 SSH = ['/usr/bin/ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
        '-o', 'ConnectTimeout=10']
@@ -54,7 +56,7 @@ def probe(remote):
     return 1
 
 
-def ensure_login(remote):
+def ensure_login(remote, *, requested=False):
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (STATE / remote).open('a') as lock:
         try:
@@ -62,7 +64,7 @@ def ensure_login(remote):
         except BlockingIOError:
             print('已有登录检查或授权正在进行，本次未执行业务命令', file=sys.stderr)
             return 1
-        status = probe(remote)
+        status = 2 if requested else probe(remote)
         if status == 0:
             return 0
         if status != 2:
@@ -85,18 +87,62 @@ def run(remote, command):
     return subprocess.run([*SSH, remote, shell]).returncode
 
 
+def listen(remote):
+    command = 'cd ~/pintuanya-cli && exec python3 -Bu login_bridge.py'
+    options = ['-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3',
+               '-o', 'ControlPath=none', '-o', 'ClearAllForwardings=yes']
+    with subprocess.Popen([*SSH, *options, remote, command], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as ssh:
+        try:
+            if ssh.stdout.readline(32) != b'READY\n':
+                return 1
+            print('已连接服务器，等待业务命令请求。', flush=True)
+            while ssh.stdout.readline(32) == b'LOGIN\n':
+                status = ensure_login(remote, requested=True)
+                ssh.stdin.write(b'OK\n' if status == 0 else b'FAILED\n')
+                ssh.stdin.flush()
+            return 1
+        finally:
+            ssh.terminate()
+
+
+def install(remote):
+    if sys.platform != 'darwin' or not PYTHON.is_file():
+        raise SystemExit('请在 Mac 上先安装项目虚拟环境和 Playwright')
+    subprocess.run([str(PYTHON), '-c', 'import playwright.sync_api'], check=True)
+    subprocess.run([*SSH, remote, 'cd ~/pintuanya-cli && test -f login_bridge.py'], check=True)
+    plist = AGENTS / (BRIDGE + '.plist')
+    settings = dict(Label=BRIDGE, KeepAlive=True, ThrottleInterval=60,
+                    LimitLoadToSessionType='Aqua',
+                    ProgramArguments=[str(PYTHON), str(ROOT / 'relogin.py'), 'listen', remote])
+    AGENTS.mkdir(parents=True, exist_ok=True)
+    if plist.exists():
+        raise SystemExit('已安装，重新配置前请先 uninstall')
+    with plist.open('xb') as handle:
+        plistlib.dump(settings, handle)
+    try:
+        subprocess.run(['launchctl', 'bootstrap', f'gui/{os.getuid()}', str(plist)], check=True)
+    except Exception:
+        plist.unlink(missing_ok=True)
+        raise
+    print('已安装 Mac 授权监听。请在服务器运行 python3 login_bridge.py status 核对连接。')
+
+
 def uninstall():
-    service = f'gui/{os.getuid()}/{LABEL}'
-    if subprocess.run(['launchctl', 'print', service], capture_output=True).returncode == 0:
-        subprocess.run(['launchctl', 'bootout', service], check=True)
-    PLIST.unlink(missing_ok=True)
-    print('旧版定时检查已停用')
+    for label in (LABEL, BRIDGE):
+        service = f'gui/{os.getuid()}/{label}'
+        if subprocess.run(['launchctl', 'print', service], capture_output=True).returncode == 0:
+            subprocess.run(['launchctl', 'bootout', service], check=True)
+        (AGENTS / (label + '.plist')).unlink(missing_ok=True)
+    print('已移除 Mac 授权监听和旧版定时检查')
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
-    actions.add_parser('uninstall', help='移除旧版 Mac 定时任务')
+    actions.add_parser('uninstall', help='移除 Mac 授权监听和旧版定时检查')
+    actions.add_parser('install', help='安装 Mac 授权监听').add_argument('remote')
+    actions.add_parser('listen', help='前台监听服务器登录请求').add_argument('remote')
     actions.add_parser('probe', help='只读检查，不唤起授权').add_argument('remote')
     business = actions.add_parser('run', help='按需登录并执行服务器业务命令')
     business.add_argument('remote')
@@ -107,6 +153,11 @@ def main(argv=None):
         return 0
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', args.remote):
         parser.error('请指定有效 SSH 别名')
+    if args.action == 'install':
+        install(args.remote)
+        return 0
+    if args.action == 'listen':
+        return listen(args.remote)
     if args.action == 'probe':
         status = probe(args.remote)
         print(['登录有效', '无法确认登录状态', '登录被拒绝，尚未恢复'][status])

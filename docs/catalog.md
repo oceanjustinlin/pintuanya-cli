@@ -20,7 +20,7 @@
 
 ## 登录与图片
 
-在 Mac 操作服务器商品时，通过 `.venv/bin/python relogin.py run my-server` 加原业务参数[按需登录](desktop-relogin.md)。文件路径以服务器工作目录为准。
+在 Mac 操作服务器商品时，通过 `.venv/bin/python relogin.py run my-server` 加原业务参数[按需登录](desktop-relogin.md)。文件路径以服务器工作目录为准。云端 agent 可直接执行原业务命令。连接 Mac 授权监听后，默认配置的读取请求遇到登录失效时会等待微信确认并继续读取。写请求不会自动重发，遇到结果不确定时保留原计划并先回查。
 
 主动发起 Mac 快捷授权使用 `.venv/bin/python pintuanya.py --no-env-file auth-login --wechat-desktop --remote my-server`。仅更新 SSH 别名指向的服务器 `~/pintuanya-cli/.env`，独立进程回查通过后沿用服务器现有登录任务。验收时可加 `--no-hooks` 跳过本次邮件和商品轮转。安装及故障处理见 [README](../README.md#mac-微信快捷授权并同步服务器)。
 

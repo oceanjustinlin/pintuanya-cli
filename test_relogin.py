@@ -35,7 +35,7 @@ class ReloginTest(unittest.TestCase):
 
     def test_no_background_entry_or_empty_run(self):
         with patch('subprocess.run') as ssh, redirect_stderr(io.StringIO()):
-            for args in [['install', 'example'], ['run', 'example'], ['run', 'example', 'auth-login'],
+            for args in [['run', 'example'], ['run', 'example', 'auth-login'],
                          ['run', 'example', 'orders', '--env-file', 'alt'], ['run', '-bad', 'orders']]:
                 with self.assertRaises(SystemExit):
                     relogin.main(args)
@@ -72,10 +72,24 @@ class ReloginTest(unittest.TestCase):
             call.assert_not_called()
 
     def test_remove_legacy_schedule(self):
-        plist = self.stamp.with_suffix('.plist')
+        plist = self.stamp.parent / (relogin.LABEL + '.plist')
         plist.touch()
-        with patch.object(relogin, 'PLIST', plist), patch('subprocess.run') as call:
+        with patch.object(relogin, 'AGENTS', self.stamp.parent), patch('subprocess.run') as call:
             call.return_value.returncode = 0
             self.assertEqual(relogin.main(['uninstall']), 0)
             self.assertEqual(call.call_args.args[0][:2], ['launchctl', 'bootout'])
             self.assertFalse(plist.exists())
+
+    def test_listener_accepts_only_fixed_request_and_does_not_poll(self):
+        from unittest.mock import MagicMock
+        for message, expected in [(b'LOGIN\n', b'OK\n'), (b'run arbitrary command\n', b'')]:
+            ssh = MagicMock()
+            ssh.stdout = io.BytesIO(b'READY\n' + message)
+            ssh.stdin = io.BytesIO()
+            with patch('subprocess.Popen') as process, patch('relogin.probe') as probe, \
+                    patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as login:
+                process.return_value.__enter__.return_value = ssh
+                relogin.listen('example')
+                self.assertEqual(ssh.stdin.getvalue(), expected)
+                self.assertEqual(login.call_count, int(bool(expected)))
+                probe.assert_not_called()
