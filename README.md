@@ -2,7 +2,7 @@
 
 用 Python 批量管理拼团呀商品，支持查询、CSV 导出、上下架、改价、冻结和删除；并可查询、导出订单用于对账统计，以及批量修改订单状态和标记。写入前先生成可预览的计划，执行时核对后台状态，并在每项操作后回查结果。
 
-需要 Python 3.9 或更高版本，仅使用标准库，无须安装依赖。本项目使用拼团呀网页使用的内部接口；接口可能随网页更新而变化，项目与拼团呀官方无关联。
+需要 Python 3.9 或更高版本，默认命令仅使用标准库，Mac 微信快捷登录另需 Playwright。本项目使用拼团呀网页使用的内部接口；接口可能随网页更新而变化，项目与拼团呀官方无关联。
 
 新增目录操作：`categories` 查询分类、`upload-image` 上传图片、`catalog-plan` / `catalog-apply` 创建单 SKU 商品、修改分类和置顶/置底。完整输入格式、执行记录和功能目录见 [商品目录功能与命令](docs/catalog.md)。
 
@@ -19,6 +19,27 @@ python3 pintuanya.py --help
 ### 设置登录信息
 
 CLI 默认自动读取脚本目录下 Git 忽略的 `.env`，不需要手动 `source`，不再读取系统钥匙串。Cookie 和 `PINTUANYA_DEVICE_ID` 成对使用；文件存在时，以文件中的这一对凭据为准，终端残留的旧值不会覆盖新登录。其他设置采用终端环境变量优先、文件补缺的规则。
+
+#### Mac 微信快捷授权并同步服务器
+
+Mac 已登录微信、已安装 Google Chrome，并配置好可免交互连接且已验证主机密钥的 SSH 别名。服务器的 `~/pintuanya-cli` 需支持成对保存凭据、订单上报和商品轮转。首次在 Mac 项目目录安装可选依赖（实测 Python 3.12）：
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install playwright
+```
+
+将 `my-server` 换为自己的 SSH 别名，运行以下命令，在独立 Chrome 窗口点击「快捷登录」并在 Mac 微信确认：
+
+```bash
+.venv/bin/python pintuanya.py --no-env-file auth-login --wechat-desktop --remote my-server
+```
+
+浏览器使用空白会话，授权结束后自动关闭。Mac 校验本次 Cookie 和设备 ID，随后通过 SSH 标准输入传递给服务器。服务器先校验，再原子更新 `~/pintuanya-cli/.env` 中的凭据对，最后启动独立进程从文件读取并执行 `check`。这里的 `--no-env-file` 仅禁用 Mac 配置。快捷登录不保存 Mac 凭据，也不安装或替换服务器代码。
+
+回查通过后仅服务器按现有规则触发邮件和商品轮转。`--no-report` 仅跳过订单上报，`--no-hooks` 本次跳过两项任务，仍会正式保存服务器凭据。默认总超时 180 秒，可传 `--timeout 360`，最多 600 秒。SSH 中断或保存后回查失败时，先执行 `ssh my-server 'cd ~/pintuanya-cli && python3 pintuanya.py auth-status'`。如微信未提供快捷登录，可在服务器目录运行原扫码命令。
+
+#### 微信扫码登录
 
 微信扫码登录（无需 F12，不会自动打开浏览器）：
 
