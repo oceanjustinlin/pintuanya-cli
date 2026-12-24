@@ -45,24 +45,23 @@ def run_command(args, config, client_class):
         client.check()
         print('登录有效')
         return
+    if args.command == 'auth-login':
+        if args.wechat_desktop:
+            if not args.remote or args.qr_output is not None:
+                raise ValueError('快捷登录需要 --remote，且不能使用 --qr-output')
+            from desktop_login import sync_login
+            sync_login(args, verify, deadline)
+            return
+        if args.remote is not None or args.no_hooks:
+            raise ValueError('--remote 和 --no-hooks 仅用于 --wechat-desktop')
     if config.path is None:
         raise ValueError('--no-env-file 模式不保存登录；请使用 --env-file')
     device = config.environ.get('PINTUANYA_DEVICE_ID') or str(uuid.uuid4())
     if args.command == 'auth-login':
         session = LoginSession(device, os.getenv('PINTUANYA_TRANSPORT', 'curl'), os.getenv('PINTUANYA_RESOLVE_IP'))
         scan_login(session, device, config.save, verify, timeout=args.timeout, qr_output=args.qr_output)
-        spawned = False
-        try:
-            import order_report
-            spawned = order_report.trigger_after_login(
-                config,
-                disabled=getattr(args, 'no_report', False),
-                output=sys.stdout,
-            )
-        except Exception:
-            pass
-        import rotation
-        rotation.login_hook(config, delay=30 if spawned else 0)
+        from login_receiver import after_login
+        after_login(config, args.no_report)
         return
     if args.clipboard:
         result = subprocess.run(['/usr/bin/pbpaste'], capture_output=True, text=True, check=False)
